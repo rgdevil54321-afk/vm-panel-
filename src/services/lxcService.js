@@ -44,6 +44,7 @@ function assertHostNotOverloaded(action = 'start') {
 const config = require('../lib/config');
 const { settings } = require('../lib/db');
 const logger = require('../lib/logger');
+const { buildLxcConfig } = require('../lib/lxcConfig');
 
 const VM_DIR = config.vmDir;
 // Templates are downloaded once and reused for every container of that distro.
@@ -237,68 +238,15 @@ function writeConfig(vm) {
     const stale = path.join(dir, 'lxc', 'config');
     if (fs.existsSync(stale)) fs.rmSync(stale, { force: true });
   } catch (_) {}
-  const memMb = Math.max(64, parseInt(vm.memory, 10) || 512);
-  const cpus = Math.max(1, parseInt(vm.cpus, 10) || 1);
-  // Hard cap gets headroom over the advertised soft limit (see the comment on
-  // the memory lines below), but never more than the host physically has.
-  const memHardMb = Math.max(memMb, Math.min(Math.round(memMb * 1.5), hostMemMb() || (memMb * 2)));
+  const text = buildLxcConfig({
+    name: containerName(vm),
+    rootfsPath: path.join(dir, 'rootfs'),
+    memory: vm.memory,
+    cpus: vm.cpus,
+    hostMemMb: hostMemMb(),
+  });
 
-  const lines = [
-    '# Managed by Venlix - edits are overwritten on next start.',
-    'lxc.uts.name = ' + containerName(vm),
-    'lxc.arch = linux64',
-    // Container root lives inside the VM directory so delete/backup/restore
-    // reuse the same per-VM folder the QEMU path uses.
-    'lxc.rootfs.path = dir:' + path.join(dir, 'rootfs'),
-    // --- host networking -----------------------------------------------------
-    'lxc.net.0.type = none',
-    // --- isolation -----------------------------------------------------------
-    // Unprivileged: root inside maps to an unprivileged host uid range, so a
-    // container escape does not hand over the host. Requires a host subuid/subgid
-    // range; we fall back to privileged below when that is unavailable.
-    'lxc.apparmor.profile = generated',
-    'lxc.cgroup2.devices.allow = c 1:3 rwm',   // /dev/null
-    'lxc.cgroup2.devices.allow = c 1:5 rwm',   // /dev/zero
-    'lxc.cgroup2.devices.allow = c 1:7 rwm',   // /dev/full
-    'lxc.cgroup2.devices.allow = c 1:8 rwm',   // /dev/random
-    'lxc.cgroup2.devices.allow = c 1:9 rwm',   // /dev/urandom
-    'lxc.cgroup2.devices.allow = c 5:0 rwm',   // /dev/tty
-    'lxc.cgroup2.devices.allow = c 5:1 rwm',   // /dev/console
-    'lxc.cgroup2.devices.allow = c 5:2 rwm',   // /dev/ptmx
-    'lxc.cgroup2.devices.allow = c 136:* rwm', // /dev/pts/*
-    'lxc.cgroup2.devices.allow = c 10:200 rwm',// /dev/net/tun
-    'lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file',
-    // --- resource limits -----------------------------------------------------
-    // Container memory model. This is the whole reason LXC exists in the panel:
-    // the advertised figure is a *soft* target, not a reservation, so many more
-    // containers fit on one box than KVM guests.
-    //
-    //   memory.high  = the advertised RAM. Above this the kernel reclaims page
-    //                  cache and aggressively throttles the cgroup, so the
-    //                  customer feels pressure at their plan size.
-    //   memory.max   = headroom above it. Setting memory.max == memory.high is a
-    //                  trap: memory.current counts page cache, so an ordinary
-    //                  file copy or package build would blow straight through the
-    //                  limit and the OOM killer would kill the container's init.
-    //                  A cap a little above the soft limit keeps the guarantee
-    //                  ("this plan is N MB") while letting bursts breathe.
-    // memory.max is capped at the host's real RAM so one container can never be
-    // handed a limit the node cannot physically back.
-    'lxc.cgroup2.memory.high = ' + memMb + 'M',
-    'lxc.cgroup2.memory.max = ' + memHardMb + 'M',
-    'lxc.cgroup2.cpu.max = ' + (cpus * 100000) + ' 100000',
-  ];
-
-  // Disable idmap/console allocation for maximum compatibility on shared hosts
-  lines.push('# idmap disabled for terminal/pts compatibility');
-  lines.push('lxc.apparmor.profile = unconfined');
-  lines.push('lxc.tty.max = 0');
-  lines.push('lxc.pty.max = 0');
-  lines.push('lxc.console.path = none');
-  lines.push('lxc.cap.drop = ');
-  lines.push('lxc.hook.autodev = 1');
-
-  fs.writeFileSync(path.join(cfgDir, 'config'), lines.join('\n') + '\n', 'utf8');
+  fs.writeFileSync(path.join(cfgDir, 'config'), text, 'utf8');
   return path.join(cfgDir, 'config');
 }
 
@@ -330,9 +278,15 @@ function canUseUnprivileged() {
 // stopped outside the panel, so never trust the DB column for a local container.
 function isRunning(vm) {
   if (!hasBin('lxc-info')) return false;
-  const r = spawnSync('lxc-info', lxcArgs(vm, ['-n', containerName(vm), '-s']), { encoding: 'utf8', timeout: 10000 });
-  if (r.status !== 0 || !r.stdout) return false;
-  return /RUNNING/i.test(r.stdout);
+  const name = containerName(vm);
+  // The panel's lxcpath is authoritative, but an older build started containers
+  // with -f and no -P, which registers them in /var/lib/lxc. Check both so
+  // those containers are still seen (and can be stopped) after an upgrade.
+  for (const args of [['-P', lxcPath(vm), '-n', name, '-s'], ['-n', name, '-s']]) {
+    const r = spawnSync('lxc-info', args, { encoding: 'utf8', timeout: 10000 });
+    if (r.status === 0 && r.stdout && /RUNNING/i.test(r.stdout)) return true;
+  }
+  return false;
 }
 
 function statusOf(vm) {
@@ -473,26 +427,31 @@ async function start(vm) {
   const logFile = path.join(dir, 'lxc-start.log');
   const name = containerName(vm);
 
-  // Guard against a stale registration left by an unclean shutdown.
-  try { spawnSync('lxc-stop', ['-f', cfgPath, '-n', name, '-k'], { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
+  // Guard against a stale registration left by an unclean shutdown. Try the
+  // panel's own lxcpath first, then the default one for containers started by
+  // an older build (which used -f without -P).
   try { spawnSync('lxc-stop', lxcArgs(vm, ['-n', name, '-k']), { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
   try { spawnSync('lxc-stop', ['-n', name, '-k'], { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
+  try { spawnSync('lxc-stop', ['-f', cfgPath, '-n', name, '-k'], { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
 
-  // Prefer explicit config path (-f) to avoid lxcpath/name resolution issues
-  let r = await run('lxc-start', ['-f', cfgPath, '-n', name, '-d', '-l', 'DEBUG', '-o', logFile], { timeout: 120000 });
+  // Start a fresh log so a previous failure cannot be reported instead of this
+  // attempt's real error.
+  try { fs.writeFileSync(logFile, ''); } catch (_) {}
+
+  // Always pass BOTH -P and -f: -P puts the runtime state (what lxc-info and
+  // lxc-attach later read) in the panel's lxcpath, while -f makes the config
+  // path explicit. The old first attempt omitted -P, so a successful start was
+  // registered in /var/lib/lxc and then reported as "did not reach RUNNING".
+  const startArgs = ['-n', name, '-d', '-l', 'DEBUG', '-o', logFile];
+  let r = await run('lxc-start', ['-P', lxcPath(vm), '-f', cfgPath, ...startArgs], { timeout: 120000 });
   if (r.code !== 0) {
-    r = await run('lxc-start', lxcArgs(vm, ['-n', name, '-d', '-l', 'DEBUG', '-o', logFile]), { timeout: 120000 });
+    // Second attempt: let the CLI find <lxcpath>/<name>/config itself. Some
+    // LXC builds are picky about combining -f with -P; the config is already
+    // written to the path the CLI expects.
+    r = await run('lxc-start', ['-P', lxcPath(vm), ...startArgs], { timeout: 120000 });
   }
   if (r.code !== 0) {
-    r = await run('lxc-start', ['-P', path.join(dir, 'lxc'), '-n', name, '-d', '-l', 'DEBUG', '-o', logFile], { timeout: 120000 });
-  }
-  if (r.code !== 0) {
-    // Last resort: try without -n if config is self-describing
-    r = await run('lxc-start', ['-f', cfgPath, '-d', '-l', 'DEBUG', '-o', logFile], { timeout: 120000 });
-  }
-  if (r.code !== 0) {
-    const detail = readTail(logFile) || r.stderr || ('lxc-start exited ' + r.code);
-    throw new Error('Container failed to start: ' + detail.slice(0, 400));
+    throw new Error('Container failed to start:\n' + startErrorDetail(logFile, r));
   }
 
   // Wait for the registered state, not just the process exit.
@@ -502,7 +461,7 @@ async function start(vm) {
     await sleep(400);
   }
   if (!isRunning(vm)) {
-    throw new Error('Container did not reach RUNNING in time. Last log: ' + (readTail(logFile) || 'none').slice(0, 300));
+    throw new Error('Container did not reach RUNNING in time. Last log:\n' + startErrorDetail(logFile, null));
   }
 
   // sshd needs a moment even after the container is RUNNING.
@@ -524,6 +483,10 @@ function stop(vm, force = false) {
   let r = spawnSync('lxc-stop', lxcArgs(vm, args), { encoding: 'utf8', timeout: force ? 20000 : 60000 });
   if (r.status !== 0 && cfgPath) {
     try { r = spawnSync('lxc-stop', ['-f', cfgPath, ...args], { encoding: 'utf8', timeout: force ? 20000 : 60000 }); } catch (_) {}
+  }
+  if (r.status !== 0) {
+    // Container registered in the default lxcpath by an older build.
+    try { r = spawnSync('lxc-stop', args, { encoding: 'utf8', timeout: force ? 20000 : 60000 }); } catch (_) {}
   }
   if (r.status !== 0) {
     const err = String(r.stderr || '');
@@ -548,9 +511,16 @@ async function restart(vm) {
 // directory itself is removed by the caller along with the VM row.
 function remove(vm) {
   const name = containerName(vm);
-  try { if (isRunning(vm)) spawnSync('lxc-stop', lxcArgs(vm, ['-n', name, '-k']), { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
+  if (isRunning(vm)) {
+    try { spawnSync('lxc-stop', lxcArgs(vm, ['-n', name, '-k']), { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
+    try { spawnSync('lxc-stop', ['-n', name, '-k'], { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
+  }
   if (hasBin('lxc-destroy')) {
-    const r = spawnSync('lxc-destroy', lxcArgs(vm, ['-n', name]), { encoding: 'utf8', timeout: 30000 });
+    let r = spawnSync('lxc-destroy', lxcArgs(vm, ['-n', name]), { encoding: 'utf8', timeout: 30000 });
+    if (r.status !== 0) {
+      // Older containers were registered in the default lxcpath.
+      r = spawnSync('lxc-destroy', ['-n', name], { encoding: 'utf8', timeout: 30000 });
+    }
     if (r.status !== 0 && !/does not exist|no such container/i.test(String(r.stderr || ''))) {
       logger.warn('[lxc] lxc-destroy for ' + name + ': ' + String(r.stderr || '').slice(0, 200));
     }
@@ -608,10 +578,15 @@ function liveStats(vm) {
 
 function containerInitPid(vm) {
   if (!hasBin('lxc-info')) return null;
-  const r = spawnSync('lxc-info', lxcArgs(vm, ['-n', containerName(vm), '-p']), { encoding: 'utf8', timeout: 8000 });
-  if (r.status !== 0 || !r.stdout) return null;
-  const m = String(r.stdout).match(/\d+/);
-  return m ? parseInt(m[0], 10) : null;
+  const name = containerName(vm);
+  for (const args of [['-P', lxcPath(vm), '-n', name, '-p'], ['-n', name, '-p']]) {
+    const r = spawnSync('lxc-info', args, { encoding: 'utf8', timeout: 8000 });
+    if (r.status === 0 && r.stdout) {
+      const m = String(r.stdout).match(/\d+/);
+      if (m) return parseInt(m[0], 10);
+    }
+  }
+  return null;
 }
 
 // Recursive size without pulling in a dependency. Only used for the stats tile.
@@ -631,7 +606,10 @@ function dirSize(dir, seen = { bytes: 0 }) {
 // Network totals come from the container's own /proc/net/dev via attach, which is
 // accurate for host networking regardless of which veth (if any) is involved.
 async function netTotals(vm) {
-  const r = await run('lxc-attach', lxcArgs(vm, ['-n', containerName(vm), '--', '/bin/sh', '-c', 'cat /proc/net/dev 2>/dev/null']), { timeout: 15000 });
+  const name = containerName(vm);
+  const tail = ['-n', name, '--', '/bin/sh', '-c', 'cat /proc/net/dev 2>/dev/null'];
+  let r = await run('lxc-attach', ['-P', lxcPath(vm), ...tail], { timeout: 15000 });
+  if (r.code !== 0) r = await run('lxc-attach', tail, { timeout: 15000 });
   if (r.code !== 0) return { rx: 0, tx: 0 };
   let rx = 0;
   let tx = 0;
@@ -686,6 +664,27 @@ function readTail(file, bytes = 4000) {
   } catch (_) {
     return '';
   }
+}
+
+// lxc-start -l DEBUG writes thousands of DEBUG/TRACE lines. The old error path
+// took the FIRST 400 characters of the last 4 KB, which is why the panel showed
+// namespace-preservation chatter and hid the actual "ERROR: ..." line that
+// followed it. Prefer the last real error/warning lines instead.
+function startErrorDetail(logFile, result, maxLines = 12) {
+  const raw = readTail(logFile, 64 * 1024);
+  const lines = raw.split('\n')
+    .map((line) => line.replace(/\s+$/, ''))
+    .filter(Boolean);
+  const errors = lines.filter((line) => /\b(ERROR|WARN|CRIT|ALERT|EMERG)\b/.test(line));
+  const nonDebug = lines.filter((line) => !/\b(DEBUG|TRACE)\b/.test(line));
+  const picked = (errors.length ? errors : (nonDebug.length ? nonDebug : lines)).slice(-maxLines);
+  let detail = picked.join('\n').trim();
+  const stderr = String((result && result.stderr) || '').trim();
+  if (stderr && !detail.includes(stderr)) detail = detail ? detail + '\n' + stderr : stderr;
+  if (!detail) detail = 'lxc-start exited ' + ((result && result.code) != null ? result.code : 'unknown');
+  // Keep the final (root-cause) part when the whole thing is still long.
+  if (detail.length > 2000) detail = detail.slice(-2000);
+  return detail;
 }
 
 function sleep(ms) {
@@ -748,6 +747,7 @@ module.exports = {
   baseDirUrl,
   containerName,
   containerDir,
+  lxcArgs,
   createContainer,
   rebuildContainer,
   unpackRootfs,

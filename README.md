@@ -109,6 +109,33 @@ sudo bash install.sh --pm2            # pm2 + boot     (option 4)
 > There is no `--admin-pass` flag. Admin credentials are always prompted for
 > interactively; `install.sh` takes no credential arguments.
 
+### LXC containers
+
+Containers are a second virtualization type alongside QEMU. They share the host
+kernel, so RAM is a cgroup limit rather than a reservation and no qcow2 image or
+cloud-init seed is needed. The host needs the classic LXC tools:
+
+```bash
+sudo apt-get install -y lxc lxc-templates
+```
+
+The generated config uses `lxc.autodev = 1` (the boolean that populates `/dev`).
+Never use `lxc.hook.autodev` for that — it is a hook **script path**, and setting
+it to `1` makes `lxc-start` try to run a program called `1`, which aborts every
+start. Containers also get a private devpts instance so SSH works, and the
+`/dev/net/tun` bind is optional so a node without the tun module still boots.
+
+If a start still fails, the panel now shows the **final** `ERROR`/`WARN` lines
+from `lxc-start.log` instead of the first 400 characters of DEBUG chatter. The
+full log is also in the server's boot-log pane. After pulling an update, restart
+the panel so the new config generator is loaded:
+
+```bash
+pm2 restart vpanel
+```
+
+Then press Start again; the config is rewritten on every start attempt.
+
 ### Shared IPv4 via Tailscale (option 15)
 
 Every VM runs on QEMU user-mode (slirp) networking with port forwards, so a

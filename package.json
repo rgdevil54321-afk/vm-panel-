@@ -10,6 +10,7 @@
     "createuser": "node scripts/createuser.js",
     "lint": "node scripts/build.js --check",
     "test": "node scripts/test-auto-full.js",
+    "test:lxc": "node scripts/test-lxc-config.js",
     "license": "node scripts/license.js"
   },
   "engines": {

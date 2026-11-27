@@ -17,6 +17,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn, spawnSync, execSync } = require('child_process');
 const state = require('./state');
+const { buildLxcConfig } = require('./lxcConfig');
 
 const NODE_DIR = path.resolve(__dirname, '..');
 const VM_DIR = path.resolve(NODE_DIR, process.env.VM_DIR || 'vms');
@@ -125,6 +126,23 @@ function readTail(file, bytes = 4000) {
   } catch (_) { return ''; }
 }
 
+// Prefer the last real ERROR/WARN lines. lxc-start -l DEBUG emits thousands of
+// DEBUG/TRACE lines, and showing the first characters of the tail hid the
+// actual failure behind namespace-preservation chatter.
+function startErrorDetail(logFile, result, maxLines = 12) {
+  const raw = readTail(logFile, 64 * 1024);
+  const lines = raw.split('\n').map((line) => line.replace(/\s+$/, '')).filter(Boolean);
+  const errors = lines.filter((line) => /\b(ERROR|WARN|CRIT|ALERT|EMERG)\b/.test(line));
+  const nonDebug = lines.filter((line) => !/\b(DEBUG|TRACE)\b/.test(line));
+  const picked = (errors.length ? errors : (nonDebug.length ? nonDebug : lines)).slice(-maxLines);
+  let detail = picked.join('\n').trim();
+  const stderr = String((result && result.stderr) || '').trim();
+  if (stderr && !detail.includes(stderr)) detail = detail ? detail + '\n' + stderr : stderr;
+  if (!detail) detail = 'lxc-start exited ' + ((result && result.code) != null ? result.code : 'unknown');
+  if (detail.length > 2000) detail = detail.slice(-2000);
+  return detail;
+}
+
 // ---------------------------------------------------------------------------
 // template download / unpack
 // ---------------------------------------------------------------------------
@@ -207,45 +225,16 @@ function writeConfig(vm) {
     const stale = path.join(dir, 'lxc', 'config');
     if (fs.existsSync(stale)) fs.rmSync(stale, { force: true });
   } catch (_) {}
-  const memMb = Math.max(64, parseInt(vm.memory, 10) || 512);
-  const cpus = Math.max(1, parseInt(vm.cpus, 10) || 1);
-  // Hard cap gets headroom over the advertised soft limit, capped at host RAM.
-  const memHardMb = Math.max(memMb, Math.min(Math.round(memMb * 1.5), hostMemMb() || (memMb * 2)));
+  const text = buildLxcConfig({
+    name: containerName(vm),
+    rootfsPath: path.join(dir, 'rootfs'),
+    memory: vm.memory,
+    cpus: vm.cpus,
+    hostMemMb: hostMemMb(),
+    managedBy: 'Venlix node agent',
+  });
 
-  const lines = [
-    '# Managed by Venlix node agent - edits are overwritten on next start.',
-    'lxc.uts.name = ' + containerName(vm),
-    'lxc.arch = linux64',
-    'lxc.rootfs.path = dir:' + path.join(dir, 'rootfs'),
-    'lxc.net.0.type = none',
-    'lxc.apparmor.profile = generated',
-    'lxc.cgroup2.devices.allow = c 1:3 rwm',
-    'lxc.cgroup2.devices.allow = c 1:5 rwm',
-    'lxc.cgroup2.devices.allow = c 1:7 rwm',
-    'lxc.cgroup2.devices.allow = c 1:8 rwm',
-    'lxc.cgroup2.devices.allow = c 1:9 rwm',
-    'lxc.cgroup2.devices.allow = c 5:0 rwm',
-    'lxc.cgroup2.devices.allow = c 5:1 rwm',
-    'lxc.cgroup2.devices.allow = c 5:2 rwm',
-    'lxc.cgroup2.devices.allow = c 136:* rwm',
-    'lxc.cgroup2.devices.allow = c 10:200 rwm',
-    'lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file',
-    // memory.high is the advertised soft limit; memory.max is headroom above it.
-    // Setting them equal makes the OOM killer fire on ordinary page-cache growth.
-    'lxc.cgroup2.memory.high = ' + memMb + 'M',
-    'lxc.cgroup2.memory.max = ' + memHardMb + 'M',
-    'lxc.cgroup2.cpu.max = ' + (cpus * 100000) + ' 100000',
-  ];
-
-  lines.push('# idmap disabled for terminal/pts compatibility');
-  lines.push('lxc.apparmor.profile = unconfined');
-  lines.push('lxc.tty.max = 0');
-  lines.push('lxc.pty.max = 0');
-  lines.push('lxc.console.path = none');
-  lines.push('lxc.cap.drop = ');
-  lines.push('lxc.hook.autodev = 1');
-
-  fs.writeFileSync(path.join(cfgDir, 'config'), lines.join('\n') + '\n', 'utf8');
+  fs.writeFileSync(path.join(cfgDir, 'config'), text, 'utf8');
   return path.join(cfgDir, 'config');
 }
 
@@ -414,9 +403,12 @@ function allocHostPort(field, min, max) {
 // ---------------------------------------------------------------------------
 function isRunning(vm) {
   if (!hasBin('lxc-info')) return false;
-  const r = spawnSync('lxc-info', lxcArgs(vm, ['-n', containerName(vm), '-s']), { encoding: 'utf8', timeout: 10000 });
-  if (r.status !== 0 || !r.stdout) return false;
-  return /RUNNING/i.test(r.stdout);
+  const name = containerName(vm);
+  for (const args of [['-P', lxcPath(vm), '-n', name, '-s'], ['-n', name, '-s']]) {
+    const r = spawnSync('lxc-info', args, { encoding: 'utf8', timeout: 10000 });
+    if (r.status === 0 && r.stdout && /RUNNING/i.test(r.stdout)) return true;
+  }
+  return false;
 }
 
 function statusOf(vm) {
@@ -425,10 +417,15 @@ function statusOf(vm) {
 
 function containerInitPid(vm) {
   if (!hasBin('lxc-info')) return null;
-  const r = spawnSync('lxc-info', lxcArgs(vm, ['-n', containerName(vm), '-p']), { encoding: 'utf8', timeout: 8000 });
-  if (r.status !== 0 || !r.stdout) return null;
-  const m = String(r.stdout).match(/\d+/);
-  return m ? parseInt(m[0], 10) : null;
+  const name = containerName(vm);
+  for (const args of [['-P', lxcPath(vm), '-n', name, '-p'], ['-n', name, '-p']]) {
+    const r = spawnSync('lxc-info', args, { encoding: 'utf8', timeout: 8000 });
+    if (r.status === 0 && r.stdout) {
+      const m = String(r.stdout).match(/\d+/);
+      if (m) return parseInt(m[0], 10);
+    }
+  }
+  return null;
 }
 
 function agentInstallScript(vm) {
@@ -490,27 +487,26 @@ async function startVm(vm) {
   const cfgPath = writeConfig(vm);
   const name = containerName(vm);
   const logFile = path.join(dir, 'lxc-start.log');
-  try { spawnSync('lxc-stop', ['-f', cfgPath, '-n', name, '-k'], { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
   try { spawnSync('lxc-stop', lxcArgs(vm, ['-n', name, '-k']), { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
   try { spawnSync('lxc-stop', ['-n', name, '-k'], { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
+  try { spawnSync('lxc-stop', ['-f', cfgPath, '-n', name, '-k'], { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
 
-  let r = await run('lxc-start', ['-f', cfgPath, '-n', name, '-d', '-l', 'DEBUG', '-o', logFile], { timeout: 120000 });
+  try { fs.writeFileSync(logFile, ''); } catch (_) {}
+
+  // -P keeps the runtime state in the agent's lxcpath (where lxc-info and
+  // lxc-attach look); -f makes the config path explicit.
+  const startArgs = ['-n', name, '-d', '-l', 'DEBUG', '-o', logFile];
+  let r = await run('lxc-start', ['-P', lxcPath(vm), '-f', cfgPath, ...startArgs], { timeout: 120000 });
   if (r.code !== 0) {
-    r = await run('lxc-start', lxcArgs(vm, ['-n', name, '-d', '-l', 'DEBUG', '-o', logFile]), { timeout: 120000 });
+    r = await run('lxc-start', ['-P', lxcPath(vm), ...startArgs], { timeout: 120000 });
   }
   if (r.code !== 0) {
-    r = await run('lxc-start', ['-P', path.join(dir, 'lxc'), '-n', name, '-d', '-l', 'DEBUG', '-o', logFile], { timeout: 120000 });
-  }
-  if (r.code !== 0) {
-    r = await run('lxc-start', ['-f', cfgPath, '-d', '-l', 'DEBUG', '-o', logFile], { timeout: 120000 });
-  }
-  if (r.code !== 0) {
-    return { ok: false, error: 'Container failed to start: ' + (readTail(logFile) || r.stderr || '').slice(0, 400) };
+    return { ok: false, error: 'Container failed to start:\n' + startErrorDetail(logFile, r) };
   }
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline && !isRunning(vm)) await sleep(400);
   if (!isRunning(vm)) {
-    return { ok: false, error: 'Container did not reach RUNNING in time: ' + (readTail(logFile) || '').slice(0, 300) };
+    return { ok: false, error: 'Container did not reach RUNNING in time. Last log:\n' + startErrorDetail(logFile, null) };
   }
   await waitForPort(vm.ssh_port, 15000);
   bootstrap(vm).catch(() => {});
@@ -527,6 +523,9 @@ function stopVm(vm, force = false) {
   let r = spawnSync('lxc-stop', lxcArgs(vm, args), { encoding: 'utf8', timeout: force ? 20000 : 60000 });
   if (r.status !== 0 && cfgPath) {
     try { r = spawnSync('lxc-stop', ['-f', cfgPath, ...args], { encoding: 'utf8', timeout: force ? 20000 : 60000 }); } catch (_) {}
+  }
+  if (r.status !== 0) {
+    try { r = spawnSync('lxc-stop', args, { encoding: 'utf8', timeout: force ? 20000 : 60000 }); } catch (_) {}
   }
   if (r.status !== 0) {
     const err = String(r.stderr || '');
@@ -546,9 +545,15 @@ async function restartVm(vm) {
 
 function removeVm(vm) {
   const name = containerName(vm);
-  try { if (isRunning(vm)) spawnSync('lxc-stop', lxcArgs(vm, ['-n', name, '-k']), { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
+  if (isRunning(vm)) {
+    try { spawnSync('lxc-stop', lxcArgs(vm, ['-n', name, '-k']), { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
+    try { spawnSync('lxc-stop', ['-n', name, '-k'], { stdio: 'ignore', timeout: 20000 }); } catch (_) {}
+  }
   if (hasBin('lxc-destroy')) {
-    try { spawnSync('lxc-destroy', lxcArgs(vm, ['-n', name]), { encoding: 'utf8', timeout: 30000 }); } catch (_) {}
+    try {
+      const r = spawnSync('lxc-destroy', lxcArgs(vm, ['-n', name]), { encoding: 'utf8', timeout: 30000 });
+      if (r.status !== 0) spawnSync('lxc-destroy', ['-n', name], { encoding: 'utf8', timeout: 30000 });
+    } catch (_) {}
   }
   try { fs.rmSync(vmDir(vm), { recursive: true, force: true }); } catch (_) {}
   state.removeVm(vm.id);
@@ -609,7 +614,10 @@ async function fullStats(vm) {
   const s = liveStats(vm);
   let net = { rx: 0, tx: 0 };
   try {
-    const r = await run('lxc-attach', lxcArgs(vm, ['-n', containerName(vm), '--', '/bin/sh', '-c', 'cat /proc/net/dev 2>/dev/null']), { timeout: 15000 });
+    const name = containerName(vm);
+    const tail = ['-n', name, '--', '/bin/sh', '-c', 'cat /proc/net/dev 2>/dev/null'];
+    let r = await run('lxc-attach', ['-P', lxcPath(vm), ...tail], { timeout: 15000 });
+    if (r.code !== 0) r = await run('lxc-attach', tail, { timeout: 15000 });
     if (r.code === 0) {
       for (const line of r.stdout.split('\n')) {
         const m = line.match(/^\s*([^\s:]+):\s*(\d+)(?:\s+\d+){7}\s+(\d+)/);

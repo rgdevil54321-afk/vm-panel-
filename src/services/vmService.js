@@ -493,7 +493,7 @@ function getBootLog(vm) {
     // Fall back to the container's own journal/dmesg through attach, which is the
     // closest thing to a serial console a container can offer.
     try {
-      const r = spawnSync('lxc-attach', ['-n', lxcService.containerName(vm), '--', '/bin/sh', '-c', 'dmesg 2>/dev/null | tail -n 100; echo; cat /var/log/syslog 2>/dev/null | tail -n 50'], { encoding: 'utf8', timeout: 15000 });
+      const r = spawnSync('lxc-attach', lxcService.lxcArgs(vm, ['-n', lxcService.containerName(vm), '--', '/bin/sh', '-c', 'dmesg 2>/dev/null | tail -n 100; echo; cat /var/log/syslog 2>/dev/null | tail -n 50']), { encoding: 'utf8', timeout: 15000 });
       if (r.status === 0 && r.stdout && r.stdout.trim()) return r.stdout;
     } catch (_) {}
     return '[Boot Log] No container output recorded yet. Start the machine to stream boot logs.';
