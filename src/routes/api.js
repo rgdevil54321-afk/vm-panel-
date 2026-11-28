@@ -295,19 +295,21 @@ router.get(['/vms/:id/status', '/vms/:id/stats'], loadVm(), async (req, res) => 
     res.status(500).json({ error: e.message });
   }
 });
-router.get('/vms/:id/bootlog', loadVm('console'), (req, res) => {
-  res.json({ ok: true, log: vmService.getBootLog(req.vm) });
+router.get('/vms/:id/bootlog', loadVm('console'), async (req, res) => {
+  res.json({ ok: true, log: await vmService.getBootLogAsync(req.vm) });
 });
 router.get('/vms/:id/bootlog/stream', loadVm('console'), (req, res) => {
-  bootLogService.handleSseStream(req, res, req.vm);
+  bootLogService.handleSseStream(req, res, req.vm).catch((e) => {
+    if (!res.headersSent) res.status(500).json({ error: e.message });
+  });
 });
-router.post('/vms/:id/bootlog/clear', loadVm('console'), (req, res) => {
-  bootLogService.clearBootLogs(req.vm);
-  res.json({ ok: true });
+router.post('/vms/:id/bootlog/clear', loadVm('console'), async (req, res) => {
+  const ok = await bootLogService.clearBootLogs(req.vm);
+  res.json({ ok });
 });
-router.get('/vms/:id/bootlog/diagnose', loadVm('console'), (req, res) => {
+router.get('/vms/:id/bootlog/diagnose', loadVm('console'), async (req, res) => {
   try {
-    const result = require('../services/bootLogAiService').diagnose(req.vm);
+    const result = await require('../services/bootLogAiService').diagnose(req.vm);
     res.json({ ok: true, ...result });
   } catch (e) {
     res.status(500).json({ error: e.message });

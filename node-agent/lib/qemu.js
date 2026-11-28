@@ -978,24 +978,59 @@ function saveVmFiles(vm, osList, data) {
   writeSeed(vm);
 }
 
-function prepareImage(vm) {
-  const img = vm.img_file;
-  if (!fs.existsSync(img)) {
-    if (!vm.img_url) throw new Error('No image URL available for VM ' + vm.name);
-    if (!hasBin('wget')) throw new Error('wget is required to download cloud images');
-    const r = spawnSync('qemu-img', ['info', img], { encoding: 'utf8' });
-    if (!fs.existsSync(img) || r.status !== 0) {
-      const tmp = img + '.tmp';
-      const dl = spawnSync('wget', ['-q', '-O', tmp, vm.img_url], { encoding: 'utf8' });
-      if (dl.status !== 0) throw new Error('Failed to download base image: ' + (dl.stderr || ''));
-      fs.renameSync(tmp, img);
-    }
+function imageInfoOk(img) {
+  if (!img || !fs.existsSync(img)) return false;
+  try { return spawnSync('qemu-img', ['info', img], { encoding: 'utf8', timeout: 30000 }).status === 0; }
+  catch (e) { return false; }
+}
+
+function templateImageUrl(vm) {
+  const key = String((vm && (vm.os_type || vm.os)) || '').toLowerCase();
+  const codename = String((vm && vm.codename) || '').toLowerCase();
+  const list = state.osList ? state.osList() : [];
+  for (const entry of list) {
+    const arr = Array.isArray(entry);
+    const name = String((arr ? entry[0] : entry && entry.name) || '').toLowerCase();
+    const code = String((arr ? entry[2] : entry && entry.codename) || '').toLowerCase();
+    const url = String((arr ? entry[3] : entry && entry.img_url) || '').trim();
+    if (!url) continue;
+    if (codename && code === codename) return url;
+    if (key && (name === key || code === key || name.includes(key))) return url;
   }
-  const resize = spawnSync('qemu-img', ['resize', img, vm.disk_size], { encoding: 'utf8' });
+  return '';
+}
+
+function prepareImage(vm) {
+  if (!hasBin('qemu-img')) throw new Error('qemu-img is required to manage KVM disk images (install qemu-utils).');
+  const img = vm.img_file || path.join(vmDir(vm), 'disk.qcow2');
+  vm.img_file = img;
+  if (imageInfoOk(img)) return img;
+
+  const url = String(vm.img_url || '').trim() || templateImageUrl(vm);
+  if (!url) throw new Error(`Image file not found: ${img}. No image URL is configured for VM ${vm.name}; reinstall it with an OS image to repair it.`);
+  if (!hasBin('wget')) throw new Error('wget is required to download cloud images');
+
+  fs.mkdirSync(path.dirname(img), { recursive: true });
+  console.error(`[qemu] image missing for ${vm.name}; downloading ${url}`);
+  const tmp = img + '.tmp';
+  const dl = spawnSync('wget', ['-q', '-O', tmp, url], { encoding: 'utf8' });
+  if (dl.status !== 0) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    throw new Error('Failed to download base image: ' + (dl.stderr || ''));
+  }
+  fs.renameSync(tmp, img);
+  if (!imageInfoOk(img)) {
+    try { fs.unlinkSync(img); } catch (_) {}
+    throw new Error(`Downloaded image for ${vm.name} is not a valid qcow2 image. Check the OS image URL and reinstall the server.`);
+  }
+
+  const resize = spawnSync('qemu-img', ['resize', img, String(vm.disk_size || '20G')], { encoding: 'utf8' });
   if (resize.status !== 0) {
     // image may be unformatted; non-fatal
   }
+  state.upsertVm(vm);
   writeSeed(vm);
+  return img;
 }
 
 // Available memory in bytes: min(host view, cgroup v1/v2 limit for containers).
@@ -1065,7 +1100,7 @@ function startVm(vm) {
       error: `Refusing to start: running VMs have committed ${Math.round(committed / 1024 / 1024)} MB, this VM wants ${Math.round(wantBytes / 1024 / 1024)} MB, and the host only has ${Math.round(totalRam / 1024 / 1024)} MB total (keeping ${Math.round(hostReserve / 1024 / 1024)} MB in reserve for the host). Starting it would push the node into an OOM kill. Stop another VM first, or lower this VM's RAM.`,
     };
   }
-  if (!vm.img_file || !fs.existsSync(vm.img_file)) {
+  if (!imageInfoOk(vm.img_file || path.join(vmDir(vm), 'disk.qcow2'))) {
     prepareImage(vm);
   }
   // Re-bake the seed on every start so template fixes and config pushes

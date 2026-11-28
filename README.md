@@ -136,6 +136,15 @@ pm2 restart vpanel
 
 Then press Start again; the config is rewritten on every start attempt.
 
+The boot-log pane tails `lxc-start.log`/`console.log` for containers, proxies
+boot logs from the owning node agent for remote servers, and shows the live LXC
+state instead of a generic "start the server first" placeholder.
+
+For KVM servers, a missing `disk.qcow2` is now repaired on start from the
+server's image URL (or the matching OS template URL) and validated with
+`qemu-img info` before QEMU launches. If no image URL is available, the error
+tells you to reinstall that server with an OS image.
+
 ### Shared IPv4 via Tailscale (option 15)
 
 Every VM runs on QEMU user-mode (slirp) networking with port forwards, so a

@@ -11,6 +11,7 @@
     "lint": "node scripts/build.js --check",
     "test": "node scripts/test-auto-full.js",
     "test:lxc": "node scripts/test-lxc-config.js",
+    "test:bootlog": "node scripts/test-bootlog-image.js",
     "license": "node scripts/license.js"
   },
   "engines": {

@@ -310,6 +310,9 @@ async function vmStatusOnNode(node, vm) {
 async function vmBootLogOnNode(node, vm) {
   return agentJson(node, { method: 'GET', path: `/vms/${vm.uuid}/bootlog` });
 }
+async function clearBootLogsOnNode(node, vm) {
+  return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/bootlog/clear`, body: '{}' });
+}
 async function reinstallVmOnNode(node, vm, data) {
   return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/reinstall`, body: JSON.stringify(data || {}), timeout: 300000 });
 }
@@ -515,7 +518,7 @@ module.exports = {
   now, allNodes, getNode, createNode, updateNode, deleteNode, nodeVmCount,
   agentRequest, agentJson, fetchNodeStats, probeNode, startHeartbeat, stopHeartbeat,
   createVmOnNode, startVmOnNode, stopVmOnNode, restartVmOnNode, deleteVmOnNode, patchVmOnNode,
-  resizeVmOnNode, vmStatsOnNode, vmStatusOnNode, vmBootLogOnNode, listVmsOnNode,
+  resizeVmOnNode, vmStatsOnNode, vmStatusOnNode, vmBootLogOnNode, clearBootLogsOnNode, listVmsOnNode,
   reinstallVmOnNode, tmateVmOnNode,
   syncOsToNode, pushUpdateToNode, pushUpdateToAll, onboardNodeByKey,
   addDiskOnNode, growDiskOnNode,

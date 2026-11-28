@@ -447,7 +447,9 @@ function attachConsoleSocket(io) {
       }
     });
 
-    socket.on('bootlog:join', ({ vmId } = {}) => {
+    socket.on('bootlog:join', async ({ vmId } = {}) => {
+      const joinSeq = (socket.data.bootLogJoinSeq || 0) + 1;
+      socket.data.bootLogJoinSeq = joinSeq;
       const vm = vmService.getVm(parseInt(vmId, 10));
       if (!vm || !vmService.canAccess(socket.data.user, vm, 'console')) {
         socket.emit('bootlog:error', 'Access denied or server not found');
@@ -462,39 +464,52 @@ function attachConsoleSocket(io) {
         status: vm.status,
         isRunning: vmService.isRunning(vm),
       });
-      socket.data.bootLogStream = bootLogService.createBootLogStream(vm, {
-        onData: (text, meta) => {
-          socket.emit('bootlog:data', {
-            text,
-            init: !!meta.init,
-            source: meta.source || 'boot',
-            vmId: vm.id,
-          });
-        },
-        onError: (e) => socket.emit('bootlog:error', e.message),
-        onClose: () => socket.emit('bootlog:close', { vmId: vm.id }),
-      });
+      try {
+        const stream = await bootLogService.createBootLogStream(vm, {
+          onData: (text, meta) => {
+            socket.emit('bootlog:data', {
+              text,
+              init: !!meta.init,
+              source: meta.source || 'boot',
+              vmId: vm.id,
+            });
+          },
+          onError: (e) => socket.emit('bootlog:error', e.message),
+          onClose: () => socket.emit('bootlog:close', { vmId: vm.id }),
+        });
+        // A leave/another join may have arrived while the node agent replied.
+        if (socket.data.bootLogJoinSeq !== joinSeq || !socket.connected) {
+          stream.close();
+        } else {
+          socket.data.bootLogStream = stream;
+        }
+      } catch (e) {
+        socket.emit('bootlog:error', e.message);
+      }
     });
 
     socket.on('bootlog:leave', () => {
+      socket.data.bootLogJoinSeq = (socket.data.bootLogJoinSeq || 0) + 1;
       if (socket.data.bootLogStream) {
         socket.data.bootLogStream.close();
         socket.data.bootLogStream = null;
       }
     });
 
-    socket.on('bootlog:clear', ({ vmId } = {}) => {
+    socket.on('bootlog:clear', async ({ vmId } = {}) => {
       const vm = vmService.getVm(parseInt(vmId, 10));
       if (!vm || !vmService.canAccess(socket.data.user, vm, 'console')) {
         socket.emit('bootlog:error', 'Access denied or server not found');
         return;
       }
-      bootLogService.clearBootLogs(vm);
-      socket.emit('bootlog:cleared', { vmId: vm.id });
+      const ok = await bootLogService.clearBootLogs(vm);
+      if (ok) socket.emit('bootlog:cleared', { vmId: vm.id });
+      else socket.emit('bootlog:error', 'Could not clear boot logs on this node');
     });
 
     socket.on('disconnect', () => {
       socket.data.joining = null;
+      socket.data.bootLogJoinSeq = (socket.data.bootLogJoinSeq || 0) + 1;
       // Detach but KEEP sessions alive so reconnects replay the buffer.
       for (const sid of Array.from(socket.data.sessions)) {
         detachFrom(findSession(sid));

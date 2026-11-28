@@ -135,9 +135,9 @@ function analyze(text) {
 /**
  * Root cause summary for a VM boot log. Pass vm (already loaded).
  */
-function diagnose(vm) {
+async function diagnose(vm) {
   let log = '';
-  try { log = vmService.getBootLog(vm); } catch (_) {}
+  try { log = await vmService.getBootLogAsync(vm); } catch (_) {}
   const metrics = {
     lines: log ? log.split('\n').length : 0,
     chars: log ? log.length : 0,

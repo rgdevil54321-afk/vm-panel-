@@ -484,38 +484,80 @@ function buildQemuArgs(vm) {
 }
 
 function getBootLog(vm) {
-  const dir = vmDir(vm);
-  // Containers have no serial device; their equivalent output is the lxc log and
-  // the container console captured by lxcService.
-  if (isLxc(vm)) {
-    const c = lxcService.bootLog(vm);
-    if (c && c.trim()) return c;
-    // Fall back to the container's own journal/dmesg through attach, which is the
-    // closest thing to a serial console a container can offer.
-    try {
-      const r = spawnSync('lxc-attach', lxcService.lxcArgs(vm, ['-n', lxcService.containerName(vm), '--', '/bin/sh', '-c', 'dmesg 2>/dev/null | tail -n 100; echo; cat /var/log/syslog 2>/dev/null | tail -n 50']), { encoding: 'utf8', timeout: 15000 });
-      if (r.status === 0 && r.stdout && r.stdout.trim()) return r.stdout;
-    } catch (_) {}
-    return '[Boot Log] No container output recorded yet. Start the machine to stream boot logs.';
-  }
-  let content = '';
-  const bootLog = path.join(dir, 'boot.log');
-  const qemuLog = path.join(dir, 'qemu.log');
-  if (fs.existsSync(bootLog)) {
-    try {
-      const data = fs.readFileSync(bootLog, 'utf8');
-      if (data && data.trim()) content += data;
-    } catch (_) {}
-  }
-  if (fs.existsSync(qemuLog)) {
-    try {
-      const qdata = fs.readFileSync(qemuLog, 'utf8');
-      if (qdata && qdata.trim()) {
-        content = (content ? content + '\n\n=== QEMU System Output ===\n' : '') + qdata;
+  try {
+    const dir = vmDir(vm);
+    // Containers have no serial device; their equivalent output is the lxc log.
+    // Always include the live LXC state so the pane is never a bare "start the
+    // server first" placeholder while the container is actually running.
+    if (isLxc(vm)) {
+      const parts = [];
+      const captured = lxcService.bootLog(vm);
+      if (captured && captured.trim()) parts.push(captured.trim());
+
+      const name = lxcService.containerName(vm);
+      const info = spawnSync('lxc-info', lxcService.lxcArgs(vm, ['-n', name, '-s']), { encoding: 'utf8', timeout: 10000 });
+      if (info.status === 0 && info.stdout && info.stdout.trim()) {
+        parts.push(`=== LXC State ===\n${info.stdout.trim()}`);
       }
-    } catch (_) {}
+
+      // The container has no serial console. dmesg/syslog through attach is the
+      // closest equivalent and still works when lxc-start.log was cleared.
+      if (lxcService.isRunning(vm)) {
+        const r = spawnSync('lxc-attach', lxcService.lxcArgs(vm, [
+          '-n', name, '--', '/bin/sh', '-c',
+          'dmesg 2>/dev/null | tail -n 80; echo; tail -n 60 /var/log/syslog 2>/dev/null',
+        ]), { encoding: 'utf8', timeout: 15000 });
+        if (r.status === 0 && r.stdout && r.stdout.trim()) {
+          parts.push(`=== Container Output ===\n${r.stdout.trim()}`);
+        }
+      }
+
+      if (parts.length) return parts.join('\n\n');
+      return lxcService.isRunning(vm)
+        ? '[Boot Log] Container is running but no output has been captured yet. Restart it to regenerate lxc-start.log.'
+        : '[Boot Log] Container is stopped. Start it to capture boot logs.';
+    }
+
+    let content = '';
+    const bootLog = path.join(dir, 'boot.log');
+    const qemuLog = path.join(dir, 'qemu.log');
+    if (fs.existsSync(bootLog)) {
+      try {
+        const data = fs.readFileSync(bootLog, 'utf8');
+        if (data && data.trim()) content += data;
+      } catch (_) {}
+    }
+    if (fs.existsSync(qemuLog)) {
+      try {
+        const qdata = fs.readFileSync(qemuLog, 'utf8');
+        if (qdata && qdata.trim()) {
+          content = (content ? content + '\n\n=== QEMU System Output ===\n' : '') + qdata;
+        }
+      } catch (_) {}
+    }
+    return content || '[Boot Log] No boot output recorded yet. Start the server to stream boot logs.';
+  } catch (e) {
+    return `[Boot Log] Unable to read logs: ${e.message}`;
   }
-  return content || '[Boot Log] No boot output recorded yet. Start the server to stream boot logs.';
+}
+
+async function getBootLogAsync(vm) {
+  // Remote VMs live on a node agent; the panel's local vms/<id> directory only
+  // holds the DB record. Proxy the agent instead of returning a local placeholder.
+  if (isRemoteVm(vm)) {
+    try {
+      const node = remoteNodeFor(vm);
+      if (!node) throw new Error('Node not found for this VM');
+      const data = await nodeRegistry.vmBootLogOnNode(node, vm);
+      const text = typeof data === 'string'
+        ? data
+        : (data && (data.log || data.bootlog || data.text));
+      if (typeof text === 'string' && text.trim()) return text;
+    } catch (e) {
+      logger.warn(`[bootlog] node read failed for vm ${vm.id}: ${e.message}`);
+    }
+  }
+  return getBootLog(vm);
 }
 
 function clearBootLog(vm) {
@@ -1201,6 +1243,61 @@ async function download(url, dest) {
       reject(e);
     });
   });
+}
+
+// A KVM disk can disappear (failed upload conversion, a reinstall that rolled
+// back, or a host cleanup). The node agent already repairs this on start; do the
+// same here so primary-node VMs behave identically instead of dying with a bare
+// "Image file not found".
+function imageTemplateUrl(vm) {
+  const key = String((vm && (vm.os_type || vm.os)) || '').toLowerCase();
+  const codename = String((vm && vm.codename) || '').toLowerCase();
+  for (const entry of getOsList()) {
+    const arr = Array.isArray(entry);
+    const name = String((arr ? entry[0] : entry && entry.name) || '').toLowerCase();
+    const code = String((arr ? entry[2] : entry && entry.codename) || '').toLowerCase();
+    const url = String((arr ? entry[3] : entry && entry.img_url) || '').trim();
+    if (!url) continue;
+    if (codename && code === codename) return url;
+    if (key && (name === key || code === key || name.includes(key))) return url;
+  }
+  return '';
+}
+
+async function ensureImage(vm) {
+  if (!hasBin('qemu-img')) throw new Error('qemu-img is required to manage KVM disk images (install qemu-utils).');
+  let img = String(vm.img_file || '').trim() || path.join(vmDir(vm), 'disk.qcow2');
+  const valid = () => {
+    if (!fs.existsSync(img)) return false;
+    try { return spawnSync('qemu-img', ['info', img], { encoding: 'utf8', timeout: 30000 }).status === 0; }
+    catch (_) { return false; }
+  };
+  if (valid()) {
+    vm.img_file = img;
+    return img;
+  }
+
+  const url = String(vm.img_url || '').trim() || imageTemplateUrl(vm);
+  if (!url) {
+    throw new Error(`Image file not found: ${img}. No image URL is configured for this server; reinstall it with an OS image to repair it.`);
+  }
+  if (!hasBin('wget')) throw new Error('wget is required to download cloud images');
+
+  fs.mkdirSync(path.dirname(img), { recursive: true });
+  logger.warn(`[vm] image missing for ${vm.name}; downloading ${url}`);
+  await download(url, img);
+  if (!valid()) {
+    try { fs.unlinkSync(img); } catch (_) {}
+    throw new Error(`Downloaded image for ${vm.name} is not a valid qcow2 image. Check the OS image URL and reinstall the server.`);
+  }
+
+  const resize = spawnSync('qemu-img', ['resize', img, String(vm.disk_size || '20G')], { encoding: 'utf8' });
+  if (resize.status !== 0) logger.warn('[vm] resize failed after image repair: ' + (resize.stderr || ''));
+  try {
+    db.prepare('UPDATE vms SET img_file = ?, updated_at = ? WHERE id = ?').run(img, now(), vm.id);
+  } catch (_) {}
+  vm.img_file = img;
+  return img;
 }
 
 function agentSeedPayload(vm) {
@@ -2180,7 +2277,8 @@ async function start(vm, { user = null } = {}) {
     return { ok: true, status: 'running' };
   }
 
-  if (!fs.existsSync(vm.img_file) && !isLxc(vm)) throw new Error(`Image file not found: ${vm.img_file}`);
+  // Self-heal a missing KVM disk. Containers have no qcow2 image and skip this.
+  if (!isLxc(vm)) await ensureImage(vm);
 
   // ---- LXC container start ----
   // Containers skip the qcow2/seed/RAM-allocation path entirely: memory is a
@@ -3059,7 +3157,7 @@ module.exports = {
   VM_DIR, vmDir, dbVms, getVm, create, start, stop, restart, remove, update,
   resizeDisk, isRunning, isRemoteVm, statusOf, serializeVm, canAccess, isOwnerOrAdmin,
   SUBUSER_PERMS, OWNER, sanitizeSubuserPerms, allocPort, allocVncPort, allocAgentPort,
-    parseForwards, usage, uptimeSeconds, memUsage, cpuUsage, diskActualUsage, liveStats, liveStatsRemote, totalDiskUsage, startOnBootAll, getOsList, getBootLog, clearBootLog, hasKvm, transferOwner, applyNeofetchSpoof,
+    parseForwards, usage, uptimeSeconds, memUsage, cpuUsage, diskActualUsage, liveStats, liveStatsRemote, totalDiskUsage, startOnBootAll, getOsList, getBootLog, getBootLogAsync, ensureImage, clearBootLog, hasKvm, transferOwner, applyNeofetchSpoof,
     // ---- virtualization -----------------------------------------------------
     VIRT_TYPES, virtType, isLxc, isContainer: isLxc, getLxcOsList: lxcService.getLxcOsList,
     lxcAvailable: lxcService.lxcAvailable, vmDir,
