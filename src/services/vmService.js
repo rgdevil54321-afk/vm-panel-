@@ -1406,7 +1406,12 @@ function writeSeed(vm) {
 
   let packages = [];
   try { packages = JSON.parse(vm.cloudinit_packages || '[]'); } catch (_) { packages = []; }
-  if (packages.length) blocks.push(`packages:\n${packages.map((p) => '  - ' + p).join('\n')}`);
+  // Terminals dial guest sshd. Guarantee it in the cloud-init package list even
+  // for a stripped custom image, instead of hoping the base image shipped it.
+  if (!packages.some((p) => String(p).trim().toLowerCase() === 'openssh-server')) {
+    packages.unshift('openssh-server');
+  }
+  blocks.push(`packages:\n${packages.map((p) => '  - ' + p).join('\n')}`);
 
   const writeFiles = [{
     path: '/etc/ssh/sshd_config.d/00-vpanel.conf',
@@ -2288,11 +2293,25 @@ async function start(vm, { user = null } = {}) {
   // to warn about. lxcService.start does the state transition and bootstrap.
   if (isLxc(vm)) {
     ensureAgentPort(vm);
-    const res = await lxcService.start(vm);
+    let res;
+    try {
+      res = await lxcService.start(vm);
+    } catch (e) {
+      // The container is actually RUNNING at this point. Keep the DB in sync so
+      // the terminal is allowed to join and finish the SSH repair; reporting it
+      // as stopped here would make console:join emit "offline" instead.
+      if (!/sshd did not become reachable/i.test(String((e && e.message) || e))) throw e;
+      res = { warning: e.message };
+    }
     setDbStatus(vm.id, 'running');
     logActivity({ user_id: user ? user.id : null, vm_id: vm.id, event: 'vm:start', details: { virt: 'lxc' } });
     webhooks.emit(vm, 'vm:start', { id: vm.id, name: vm.name });
-    return { ok: true, status: 'running', message: res && res.already ? 'already running' : undefined };
+    return {
+      ok: true,
+      status: 'running',
+      message: res && res.already ? 'already running' : undefined,
+      warning: res && res.warning,
+    };
   }
 
   // Refresh the seed on every start so template fixes reach existing VMs.

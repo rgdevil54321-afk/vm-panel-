@@ -13,6 +13,8 @@ const path = require('path');
 
 const panel = require('../src/lib/lxcConfig');
 const agent = require('../node-agent/lib/lxcConfig');
+const panelSsh = require('../src/lib/lxcSsh');
+const agentSsh = require('../node-agent/lib/lxcSsh');
 
 const base = {
   name: 'vp-42-test',
@@ -64,6 +66,31 @@ assert(cfg.includes('lxc.cgroup2.cpu.max = 400000 100000'));
 assert(render(panel, { memory: '100000', hostMemMb: 100000 }).includes('lxc.cgroup2.memory.max = 100000M'),
   'memory.max must never exceed the host RAM');
 
+// The SSH repair script must be identical in both engines. It used to rely on
+// systemctl and a sed edit of sshd_config, which left the terminal at
+// "sshd not reachable" whenever the template had no running systemd.
+const sshInput = { sshPort: 25505, password: "pa'ss", username: 'john', agentScript: 'echo agent' };
+const panelScript = panelSsh.buildLxcSshBootstrap(Object.assign({ managedBy: 'Venlix panel' }, sshInput));
+const agentScript = agentSsh.buildLxcSshBootstrap(Object.assign({ managedBy: 'Venlix node agent' }, sshInput));
+assert.strictEqual(withoutHeader(panelScript), withoutHeader(agentScript),
+  'panel and node agent must run the same LXC SSH repair');
+for (const needed of [
+  'Port 25505',
+  'PermitRootLogin yes',
+  'PasswordAuthentication yes',
+  'mkdir -p /etc/ssh /run/sshd /var/log',
+  'ssh-keygen -A',
+  'PidFile /run/vpanel-sshd.pid',
+  '"$SSHD" -t -f /etc/ssh/sshd_vpanel_config',
+  '"$SSHD" -f /etc/ssh/sshd_vpanel_config -E /var/log/vpanel-sshd.log',
+  'echo "[vpanel-ssh] sshd ready on 25505"',
+]) {
+  assert(panelScript.includes(needed), 'SSH repair script is missing: ' + needed);
+}
+assert(!panelScript.includes('systemctl enable'), 'SSH repair must not depend on systemd inside LXC');
+assert(panelScript.includes("'root:pa'\\''ss'"), 'passwords with quotes must be shell-quoted');
+assert(panelScript.includes("'john:pa'\\''ss'"), 'user passwords with quotes must be shell-quoted');
+
 // Both engines must pass -P so lxc-info / lxc-attach see the same container.
 for (const rel of ['../src/services/lxcService.js', '../node-agent/lib/lxc.js']) {
   const src = fs.readFileSync(path.join(__dirname, rel), 'utf8');
@@ -73,6 +100,25 @@ for (const rel of ['../src/services/lxcService.js', '../node-agent/lib/lxc.js'])
     rel + ' must not start without -P (runtime state would land in /var/lib/lxc)');
   assert(src.includes('startErrorDetail(logFile, r)'),
     rel + ' must report the final LXC error lines');
+  assert(src.includes('const sshReady = await ensureSshReady(vm, 30000)'),
+    rel + ' must configure sshd before declaring start successful');
+  assert(!src.includes('await waitForPort(vm.ssh_port, 15000)'),
+    rel + ' must not wait for sshd before bootstrapping it');
+  assert(src.includes("sock.once('close', retry)"),
+    rel + ' waitForPort must settle on socket close as well as error');
+  assert(src.includes('ssh-bootstrap.log'), rel + ' must expose SSH repair output in boot logs');
 }
 
-console.log('LXC config regression tests passed.');
+// Opening a terminal must repair an already-running container, not just wait.
+const appSrc = fs.readFileSync(path.join(__dirname, '../src/app.js'), 'utf8');
+assert(appSrc.includes('await lxcService.ensureSshReady(vm, 30000)'),
+  'console:join must repair local LXC sshd before dialling');
+assert(appSrc.includes('nodeRegistry.repairSshOnNode(node, vm)'),
+  'console:join must repair remote LXC sshd through the node agent');
+const agentSrc = fs.readFileSync(path.join(__dirname, '../node-agent/agent.js'), 'utf8');
+assert(agentSrc.includes("sub === '/ssh/repair'"), 'node agent must expose SSH repair');
+const seedSrc = fs.readFileSync(path.join(__dirname, '../src/services/vmService.js'), 'utf8');
+assert(seedSrc.includes("packages.unshift('openssh-server')"),
+  'KVM cloud-init must guarantee openssh-server');
+
+console.log('LXC config / SSH repair regression tests passed.');

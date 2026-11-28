@@ -18,6 +18,7 @@ const crypto = require('crypto');
 const { spawn, spawnSync, execSync } = require('child_process');
 const state = require('./state');
 const { buildLxcConfig } = require('./lxcConfig');
+const { buildLxcSshBootstrap } = require('./lxcSsh');
 
 const NODE_DIR = path.resolve(__dirname, '..');
 const VM_DIR = path.resolve(NODE_DIR, process.env.VM_DIR || 'vms');
@@ -256,6 +257,13 @@ function writeContainerIdentity(vm, root) {
       fs.writeFileSync(hosts, txt.replace(/^\n+/, ''), 'utf8');
     }
   } catch (_) {}
+  // The guest shares the host netns but has its own DNS mount namespace. Seed
+  // the host resolvers so the SSH repair can apt-get openssh-server on minimal
+  // templates whose /etc/resolv.conf points at a missing systemd path.
+  try {
+    const resolv = fs.readFileSync('/etc/resolv.conf', 'utf8').trim();
+    if (resolv) fs.writeFileSync(path.join(root, 'etc/resolv.conf'), resolv + '\n', 'utf8');
+  } catch (_) {}
   if (vm.password) {
     try {
       const r = spawnSync('openssl', ['passwd', '-6', String(vm.password)], { encoding: 'utf8', timeout: 15000 });
@@ -443,20 +451,44 @@ function agentInstallScript(vm) {
   ].join('\n');
 }
 
+// Same repair as the panel engine: install/configure/start sshd directly,
+// never assume systemd is running inside the container.
 async function bootstrap(vm) {
   const name = containerName(vm);
-  const steps = [
-    `sed -i 's/^#\\?Port .*/Port ${vm.ssh_port || 22}/' /etc/ssh/sshd_config 2>/dev/null || true`,
-    `sed -i 's/^#\\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true`,
-    `sed -i 's/^#\\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config 2>/dev/null || true`,
-    `(command -v systemctl >/dev/null && systemctl enable --now ssh 2>/dev/null) || (command -v systemctl >/dev/null && systemctl enable --now sshd 2>/dev/null) || (command -v rc-update >/dev/null && rc-update add sshd default && rc-service sshd start 2>/dev/null) || (/etc/init.d/sshd start 2>/dev/null) || true`,
-    vm.password ? `echo 'root:${String(vm.password).replace(/'/g, "'\\''")}' | chpasswd 2>/dev/null || true` : '',
-    vm.username && vm.username !== 'root'
-      ? `(id ${vm.username} >/dev/null 2>&1 || useradd -m -s /bin/bash ${vm.username} 2>/dev/null || adduser -D -s /bin/sh ${vm.username} 2>/dev/null) || true; echo '${vm.username}:${String(vm.password || 'root').replace(/'/g, "'\\''")}' | chpasswd 2>/dev/null || true`
-      : '',
-    agentInstallScript(vm),
-  ].filter(Boolean).join('\n');
-  return run('lxc-attach', lxcArgs(vm, ['-n', name, '--', '/bin/sh', '-c', steps]), { timeout: 180000 });
+  const script = buildLxcSshBootstrap({
+    sshPort: vm.ssh_port,
+    password: vm.password,
+    username: vm.username,
+    agentScript: agentInstallScript(vm),
+    managedBy: 'Venlix node agent',
+  });
+  const r = await run('lxc-attach', lxcArgs(vm, ['-n', name, '--', '/bin/sh', '-c', script]), { timeout: 180000 });
+  const logFile = path.join(vmDir(vm), 'ssh-bootstrap.log');
+  const entry = `\n=== SSH bootstrap ${new Date().toISOString()} (exit ${r.code}) ===\n${r.stdout || ''}\n${r.stderr || ''}\n`;
+  try { fs.appendFileSync(logFile, entry, 'utf8'); } catch (_) {}
+  return r;
+}
+
+const SSH_REPAIR = new Map();
+
+async function ensureSshReady(vm, timeoutMs = 30000) {
+  if (!vm || !vm.ssh_port || !isRunning(vm)) return false;
+  if (await waitForPort(vm.ssh_port, 1200)) return true;
+
+  const key = String(vm.id);
+  if (SSH_REPAIR.has(key)) return SSH_REPAIR.get(key);
+
+  const job = (async () => {
+    if (await waitForPort(vm.ssh_port, 800)) return true;
+    let r = await bootstrap(vm);
+    if (r.code === 0 && await waitForPort(vm.ssh_port, timeoutMs)) return true;
+    await sleep(1500);
+    r = await bootstrap(vm);
+    return r.code === 0 && await waitForPort(vm.ssh_port, timeoutMs);
+  })().finally(() => { SSH_REPAIR.delete(key); });
+
+  SSH_REPAIR.set(key, job);
+  return job;
 }
 
 function waitForPort(port, timeoutMs) {
@@ -464,15 +496,28 @@ function waitForPort(port, timeoutMs) {
     if (!port) return resolve(false);
     const net = require('net');
     const deadline = Date.now() + timeoutMs;
+    let settled = false;
+    let retryTimer = null;
+
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      resolve(ok);
+    };
+    const retry = () => {
+      if (settled || retryTimer) return;
+      if (Date.now() >= deadline) return finish(false);
+      retryTimer = setTimeout(() => { retryTimer = null; attempt(); }, 400);
+    };
     const attempt = () => {
+      if (settled) return;
+      if (Date.now() >= deadline) return finish(false);
       const sock = net.connect({ host: '127.0.0.1', port });
-      sock.on('connect', () => { sock.destroy(); resolve(true); });
-      sock.on('error', () => {
-        sock.destroy();
-        if (Date.now() >= deadline) return resolve(false);
-        setTimeout(attempt, 500);
-      });
-      sock.setTimeout(2000, () => { sock.destroy(); });
+      sock.setTimeout(Math.min(2000, Math.max(250, deadline - Date.now())), () => sock.destroy());
+      sock.once('connect', () => { sock.destroy(); finish(true); });
+      sock.once('error', retry);
+      sock.once('close', retry);
     };
     attempt();
   });
@@ -508,9 +553,15 @@ async function startVm(vm) {
   if (!isRunning(vm)) {
     return { ok: false, error: 'Container did not reach RUNNING in time. Last log:\n' + startErrorDetail(logFile, null) };
   }
-  await waitForPort(vm.ssh_port, 15000);
-  bootstrap(vm).catch(() => {});
-  setTimeout(() => { bootstrap(vm).catch(() => {}); }, 8000);
+  // Configure and start sshd before waiting on the port. The previous order
+  // waited for a port nothing was listening on and then bootstrapped in the
+  // background, which produced "sshd not reachable" on fresh containers.
+  const sshReady = await ensureSshReady(vm, 30000);
+  if (!sshReady) {
+    // The container is running; keep start successful so the panel marks it
+    // running and the terminal can join to finish the repair.
+    return { ok: true, warning: `Container started but sshd did not become reachable on 127.0.0.1:${vm.ssh_port}. See ssh-bootstrap.log in the Boot Logs tab.` };
+  }
   return { ok: true };
 }
 
@@ -655,7 +706,7 @@ async function fullStats(vm) {
 function bootLog(vm) {
   const dir = vmDir(vm);
   const parts = [];
-  for (const f of ['lxc-start.log', 'console.log']) {
+  for (const f of ['lxc-start.log', 'console.log', 'ssh-bootstrap.log']) {
     const p = path.join(dir, f);
     try { if (fs.existsSync(p)) parts.push(fs.readFileSync(p, 'utf8')); } catch (_) {}
   }
@@ -669,7 +720,7 @@ function bootLog(vm) {
 
 function clearBootLog(vm) {
   const dir = vmDir(vm);
-  for (const f of ['lxc-start.log', 'console.log']) {
+  for (const f of ['lxc-start.log', 'console.log', 'ssh-bootstrap.log']) {
     try { fs.truncateSync(path.join(dir, f), 0); } catch (_) {}
   }
   return { ok: true };
@@ -753,6 +804,8 @@ module.exports = {
   fullStats,
   bootLog,
   clearBootLog,
+  bootstrap,
+  ensureSshReady,
   updateVm,
   resizeDisk,
   startOnBootAll,

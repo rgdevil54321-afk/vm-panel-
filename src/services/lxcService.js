@@ -23,6 +23,7 @@ const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
 const { spawn, spawnSync, execFileSync } = require('child_process');
+const { buildLxcSshBootstrap } = require('../lib/lxcSsh');
 
 function hostLoadInfo() {
   try {
@@ -334,6 +335,14 @@ function writeContainerIdentity(vm, root) {
       fs.writeFileSync(hosts, txt.replace(/^\n+/, ''), 'utf8');
     }
   } catch (_) {}
+  // The container shares the host network namespace, but DNS is per mount
+  // namespace. Tarball templates often point /etc/resolv.conf at a systemd path
+  // that does not exist inside the rootfs, which makes the sshd install step
+  // fail with "Could not resolve archive.ubuntu.com". Seed the host resolvers.
+  try {
+    const resolv = fs.readFileSync('/etc/resolv.conf', 'utf8').trim();
+    if (resolv) fs.writeFileSync(path.join(root, 'etc/resolv.conf'), resolv + '\n', 'utf8');
+  } catch (_) {}
   // Root password hash: openssl is a hard dependency of the panel already, and
   // falling back to chpasswd happens in the bootstrap script.
   if (vm.password) {
@@ -353,34 +362,29 @@ function writeContainerIdentity(vm, root) {
 
 // Everything that has to happen once the container is up: sshd listening on the
 // panel's port, the guest agent installed so the file manager works, the
-// customer's chosen username created. All of it is best-effort - a container
-// that boots but fails a nicety is still better than one that refuses to start.
+// customer's chosen username created. The old version sed-edited sshd_config,
+// then called systemctl and returned immediately; on templates with no
+// openssh-server or no running systemd that left the terminal permanently at
+// "sshd not reachable". The generated script now installs, configures AND
+// starts sshd itself, and verifies it before returning.
 async function bootstrap(vm) {
   const name = containerName(vm);
-  const steps = [];
-
-  // The distro templates ship without a configured sshd; enable and start it.
-  steps.push(
-    // Make sure the port matches what the panel dials.
-    `sed -i 's/^#\\?Port .*/Port ${vm.ssh_port || 22}/' /etc/ssh/sshd_config 2>/dev/null || true`,
-    // Permit root login with a password - this is a rented container, the
-    // password is the credential the panel hands the customer.
-    `sed -i 's/^#\\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true`,
-    `sed -i 's/^#\\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config 2>/dev/null || true`,
-    // Distros differ on the service manager; cover all three spellings.
-    `(command -v systemctl >/dev/null && systemctl enable --now ssh 2>/dev/null) || (command -v systemctl >/dev/null && systemctl enable --now sshd 2>/dev/null) || (command -v rc-update >/dev/null && rc-update add sshd default && rc-service sshd start 2>/dev/null) || (/etc/init.d/sshd start 2>/dev/null) || true`,
-    // Apply the password even when the rootfs pre-seed did not take.
-    vm.password ? `echo 'root:${String(vm.password).replace(/'/g, "'\\''")}' | chpasswd 2>/dev/null || true` : '',
-    // Customer username, when it is not the distro default.
-    vm.username && vm.username !== 'root'
-      ? `(id ${vm.username} >/dev/null 2>&1 || useradd -m -s /bin/bash ${vm.username} 2>/dev/null || adduser -D -s /bin/sh ${vm.username} 2>/dev/null) || true; echo '${vm.username}:${String(vm.password || 'root').replace(/'/g, "'\\''")}' | chpasswd 2>/dev/null || true`
-      : '',
-    // Guest agent: gives the panel the file manager, exec and read/write APIs.
-    agentInstallScript(vm)
-  ).filter(Boolean);
-
-  const script = steps.join('\n');
+  const script = buildLxcSshBootstrap({
+    sshPort: vm.ssh_port,
+    password: vm.password,
+    username: vm.username,
+    agentScript: agentInstallScript(vm),
+    managedBy: 'Venlix panel',
+  });
   const r = await run('lxc-attach', lxcArgs(vm, ['-n', name, '--', '/bin/sh', '-c', script]), { timeout: 180000 });
+
+  // Keep the repair output next to lxc-start.log so Boot Logs shows *why* sshd
+  // failed instead of a bare connection-refused. Never write the script itself:
+  // it contains the account password.
+  const logFile = path.join(containerDir(vm), 'ssh-bootstrap.log');
+  const entry = `\n=== SSH bootstrap ${now()} (exit ${r.code}) ===\n${r.stdout || ''}\n${r.stderr || ''}\n`;
+  try { fs.appendFileSync(logFile, entry, 'utf8'); } catch (_) {}
+
   if (r.code !== 0) {
     logger.warn('[lxc] bootstrap for vm ' + vm.id + ' reported: ' + (r.stderr || r.stdout || 'exit ' + r.code).slice(0, 400));
   }
@@ -464,12 +468,17 @@ async function start(vm) {
     throw new Error('Container did not reach RUNNING in time. Last log:\n' + startErrorDetail(logFile, null));
   }
 
-  // sshd needs a moment even after the container is RUNNING.
-  await waitForPort(vm.ssh_port, 15000);
-  bootstrap(vm).catch((e) => logger.warn('[lxc] bootstrap error for vm ' + vm.id + ': ' + e.message));
-  // Bootstrap is async; nudge sshd once more shortly after in case the first
-  // attempt raced the container's init.
-  setTimeout(() => { bootstrap(vm).catch(() => {}); }, 8000);
+  // The container being RUNNING says nothing about sshd. Install/configure/
+  // start it FIRST, then wait for the port. The old order waited 15s on a port
+  // nothing was listening on and fired bootstrap in the background, so every
+  // fresh template reported "sshd not reachable" in the terminal.
+  const sshReady = await ensureSshReady(vm, 30000);
+  if (!sshReady) {
+    throw new Error(
+      `Container started but sshd did not become reachable on 127.0.0.1:${vm.ssh_port}. ` +
+      `Open the Boot Logs tab for the ssh-bootstrap.log output. If openssh-server could not be installed, reinstall this container with an OS image that includes it.`
+    );
+  }
   return { ok: true };
 }
 
@@ -625,7 +634,7 @@ async function netTotals(vm) {
 function bootLog(vm) {
   const dir = containerDir(vm);
   const parts = [];
-  for (const f of ['lxc-start.log', 'console.log']) {
+  for (const f of ['lxc-start.log', 'console.log', 'ssh-bootstrap.log']) {
     const p = path.join(dir, f);
     try { if (fs.existsSync(p)) parts.push(fs.readFileSync(p, 'utf8')); } catch (_) {}
   }
@@ -634,7 +643,7 @@ function bootLog(vm) {
 
 function clearBootLog(vm) {
   const dir = containerDir(vm);
-  for (const f of ['lxc-start.log', 'console.log']) {
+  for (const f of ['lxc-start.log', 'console.log', 'ssh-bootstrap.log']) {
     try { fs.truncateSync(path.join(dir, f), 0); } catch (_) {}
   }
   return { ok: true };
@@ -691,20 +700,73 @@ function sleep(ms) {
   return new Promise((res) => setTimeout(res, ms));
 }
 
+// One repair at a time per container: ten terminal tabs must not run ten
+// concurrent apt installs inside the same rootfs.
+const SSH_REPAIR = new Map();
+
+// Bring sshd up on a container that is already RUNNING. Used by start() and by
+// console:join, so an old container that booted before this fix heals itself
+// the first time the customer opens its terminal.
+async function ensureSshReady(vm, timeoutMs = 30000) {
+  if (!vm || !vm.ssh_port || !isRunning(vm)) return false;
+  if (await waitForPort(vm.ssh_port, 1200)) return true;
+
+  const key = String(vm.id);
+  if (SSH_REPAIR.has(key)) return SSH_REPAIR.get(key);
+
+  const job = (async () => {
+    // Another tab may have fixed it while we waited for the lock.
+    if (await waitForPort(vm.ssh_port, 800)) return true;
+    logger.info(`[lxc] vm ${vm.id}: sshd not listening on ${vm.ssh_port}; starting SSH repair`);
+
+    let r = await bootstrap(vm);
+    if (r.code === 0 && await waitForPort(vm.ssh_port, timeoutMs)) return true;
+
+    // A slow apt mirror or a not-yet-mounted /run can make the first pass fail.
+    // Retry once with a fresh script before giving the user an error.
+    await sleep(1500);
+    r = await bootstrap(vm);
+    const ok = r.code === 0 && await waitForPort(vm.ssh_port, timeoutMs);
+    if (!ok) {
+      logger.warn(`[lxc] vm ${vm.id}: sshd still not reachable on ${vm.ssh_port} after SSH repair`);
+    }
+    return ok;
+  })().finally(() => { SSH_REPAIR.delete(key); });
+
+  SSH_REPAIR.set(key, job);
+  return job;
+}
+
 function waitForPort(port, timeoutMs) {
   return new Promise((resolve) => {
     if (!port) return resolve(false);
     const net = require('net');
     const deadline = Date.now() + timeoutMs;
+    let settled = false;
+    let retryTimer = null;
+
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      resolve(ok);
+    };
+    const retry = () => {
+      if (settled || retryTimer) return;
+      if (Date.now() >= deadline) return finish(false);
+      retryTimer = setTimeout(() => { retryTimer = null; attempt(); }, 400);
+    };
     const attempt = () => {
+      if (settled) return;
+      if (Date.now() >= deadline) return finish(false);
       const sock = net.connect({ host: '127.0.0.1', port });
-      sock.on('connect', () => { sock.destroy(); resolve(true); });
-      sock.on('error', () => {
-        sock.destroy();
-        if (Date.now() >= deadline) return resolve(false);
-        setTimeout(attempt, 500);
-      });
-      sock.setTimeout(2000, () => { sock.destroy(); });
+      sock.setTimeout(Math.min(2000, Math.max(250, deadline - Date.now())), () => sock.destroy());
+      sock.once('connect', () => { sock.destroy(); finish(true); });
+      sock.once('error', retry);
+      // A timed-out connect destroys the socket without emitting 'error'. The
+      // old implementation only listened for 'error', so waitForPort could hang
+      // forever and the terminal never got past "sshd not yet reachable".
+      sock.once('close', retry);
     };
     attempt();
   });
@@ -766,6 +828,7 @@ module.exports = {
   clearBootLog,
   resizeDisk,
   bootstrap,
+  ensureSshReady,
   dirSize,
   genAgentToken,
   genPassword,

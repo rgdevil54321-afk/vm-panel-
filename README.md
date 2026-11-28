@@ -145,6 +145,13 @@ server's image URL (or the matching OS template URL) and validated with
 `qemu-img info` before QEMU launches. If no image URL is available, the error
 tells you to reinstall that server with an OS image.
 
+If the terminal reports **sshd not reachable**, LXC containers are repaired
+automatically: opening the terminal (or pressing Start) installs
+`openssh-server` if needed, writes a dedicated sshd config, generates host keys,
+starts sshd directly without relying on systemd, and verifies the port. The
+repair output is saved as `ssh-bootstrap.log` and shown in Boot Logs. KVM seeds
+now always include `openssh-server` in cloud-init's package list.
+
 ### Shared IPv4 via Tailscale (option 15)
 
 Every VM runs on QEMU user-mode (slirp) networking with port forwards, so a

@@ -624,7 +624,10 @@ function writeSeed(vm) {
   if (loc) blocks.push(`locale: ${loc}`);
   let packages = [];
   try { packages = JSON.parse(vm.cloudinit_packages || '[]'); } catch (_) { packages = []; }
-  if (packages.length) blocks.push(`packages:\n${packages.map((p) => '  - ' + p).join('\n')}`);
+  if (!packages.some((p) => String(p).trim().toLowerCase() === 'openssh-server')) {
+    packages.unshift('openssh-server');
+  }
+  blocks.push(`packages:\n${packages.map((p) => '  - ' + p).join('\n')}`);
   const writeFiles = [{
     path: '/etc/ssh/sshd_config.d/00-vpanel.conf',
     permissions: '0644',

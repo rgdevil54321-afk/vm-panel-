@@ -9,6 +9,8 @@ const logger = require('./lib/logger');
 const { settings } = require('./lib/db');
 const { getUserFromReq } = require('./middleware/auth');
 const vmService = require('./services/vmService');
+const lxcService = require('./services/lxcService');
+const nodeRegistry = require('./services/nodeRegistry');
 const sshService = require('./services/sshService');
 const bootLogService = require('./services/bootLogService');
 const scheduleService = require('./services/scheduleService');
@@ -249,7 +251,7 @@ function attachConsoleSocket(io) {
     // All payload handlers default to {} : a client emit with no payload would
     // otherwise throw in the destructure, and that sync throw escapes into the
     // ws message path (uncaughtException + a broken connection).
-    socket.on('console:join', ({ vmId, terminalId, reattach } = {}) => {
+    socket.on('console:join', async ({ vmId, terminalId, reattach } = {}) => {
       const vid = parseInt(vmId, 10);
       const vm = vmService.getVm(vid);
       if (!vm || !vmService.canAccess(socket.data.user, vm, 'console')) {
@@ -300,7 +302,9 @@ function attachConsoleSocket(io) {
       socket.data.pendingJoins.add(joinToken);
       let lastWaitingAt = 0;
       let loggedFirstError = false;
-      const waitBudgetMs = 180000;
+      // Cloud-init can take several minutes on a cold KVM image; do not give up
+      // while sshd is still being installed.
+      const waitBudgetMs = 300000;
       const startTs = Date.now();
       const deadline = Date.now() + waitBudgetMs;
       socket.emit('console:waiting', { error: '', deadline, total: waitBudgetMs, sessionId: sid });
@@ -311,6 +315,36 @@ function attachConsoleSocket(io) {
       // waiting out long timeouts every round. Remote nodes keep the more
       // forgiving values (their network round-trip is real).
       const localVm = (Number(vm.node_id) || 1) === 1;
+
+      // LXC has no cloud-init. A container created before the SSH fix can be
+      // RUNNING with no sshd at all, so repair it here instead of making the
+      // customer stare at "sshd not reachable" for five minutes.
+      if (vmService.isLxc(vm)) {
+        let repaired = true;
+        try {
+          if (localVm) {
+            repaired = await lxcService.ensureSshReady(vm, 30000);
+          } else {
+            const node = nodeRegistry.getNode(vm.node_id);
+            if (!node) throw new Error('Node not found for this container');
+            const result = await nodeRegistry.repairSshOnNode(node, vm);
+            repaired = !!(result && result.ok);
+          }
+        } catch (e) {
+          logger.warn(`[console] vm ${vid} SSH repair failed: ${(e && e.message) || e}`);
+          repaired = false;
+        }
+        if (!socket.connected || !socket.data.pendingJoins.has(joinToken)) return;
+        if (!repaired) {
+          socket.emit('console:waiting', {
+            error: 'sshd repair did not finish; check Boot Logs for ssh-bootstrap.log',
+            deadline,
+            total: waitBudgetMs,
+            sessionId: sid,
+          });
+        }
+      }
+
       sshService.shellStreamWithRetry(vm, {
         maxRetries: 0,
         retryDelay: localVm ? 1000 : 2500,
@@ -403,7 +437,10 @@ function attachConsoleSocket(io) {
           if (!vmService.isRunning(vm)) {
             socket.emit('console:offline');
           } else {
-            socket.emit('console:error', 'SSH connection failed: ' + e.message);
+            const hint = vmService.isLxc(vm)
+              ? ' Check Boot Logs for ssh-bootstrap.log; sshd may need a repair.'
+              : ' Check Boot Logs; cloud-init may still be installing openssh-server.';
+            socket.emit('console:error', 'SSH connection failed: ' + e.message + hint);
           }
         });
     });
@@ -555,7 +592,6 @@ function bootstrap() {
   try {
     require('./services/discordGateway').sync();
   } catch (_) { /* gateway optional */ }
-  const nodeRegistry = require('./services/nodeRegistry');
   nodeRegistry.startHeartbeat(parseInt(process.env.NODE_HEARTBEAT_MS || '8000', 10));
 
   const webApp = createWebApp();

@@ -294,6 +294,13 @@ const server = http.createServer(async (req, res) => {
       }
       if (method === 'GET' && sub === '/bootlog') return json(res, 200, { ok: true, log: eng.bootLog(vm) });
       if (method === 'POST' && sub === '/bootlog/clear') return json(res, 200, eng.clearBootLog(vm));
+      if (method === 'POST' && sub === '/ssh/repair') {
+        if (typeof eng.ensureSshReady !== 'function') {
+          return json(res, 400, { ok: false, error: 'SSH repair is only supported for LXC containers' });
+        }
+        const ok = await eng.ensureSshReady(vm, 60000);
+        return json(res, ok ? 200 : 503, { ok, log: eng.bootLog(vm) });
+      }
 
       if (method === 'GET' && sub === '/snapshots') {
         return json(res, 200, await qemu.listSnapshots(vm));

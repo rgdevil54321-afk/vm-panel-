@@ -66,6 +66,7 @@ async function createBootLogStream(vm, { onData, onError, onClose, pollInterval 
     tailFiles.unshift(
       { file: path.join(dir, 'lxc-start.log'), label: 'LXC' },
       { file: path.join(dir, 'console.log'), label: 'LXC Console' },
+      { file: path.join(dir, 'ssh-bootstrap.log'), label: 'SSH Repair' },
     );
   }
 
