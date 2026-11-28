@@ -258,9 +258,15 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req);
         let force = false;
         try { force = !!(JSON.parse(body.toString() || '{}').force); } catch (e) {}
-        return json(res, 200, { ok: true, result: eng.stopVm(vm, force) });
+        const result = await eng.stopVm(vm, force);
+        if (result && result.ok === false) return json(res, 500, { ok: false, error: result.error || 'Failed to stop' });
+        return json(res, 200, { ok: true, result });
       }
-      if (method === 'POST' && sub === '/restart') return json(res, 200, { ok: true, result: await eng.restartVm(vm) });
+      if (method === 'POST' && sub === '/restart') {
+        const result = await eng.restartVm(vm);
+        if (result && result.ok === false) return json(res, 500, { ok: false, error: result.error || 'Failed to restart' });
+        return json(res, 200, { ok: true, result });
+      }
       if (method === 'POST' && sub === '/resize') {
         const body = await readBody(req);
         const data = JSON.parse(body.toString() || '{}');

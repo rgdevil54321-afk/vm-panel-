@@ -152,6 +152,18 @@ starts sshd directly without relying on systemd, and verifies the port. The
 repair output is saved as `ssh-bootstrap.log` and shown in Boot Logs. KVM seeds
 now always include `openssh-server` in cloud-init's package list.
 
+Boot logs no longer show `Can't load config file ... client.conf: No such file
+or directory`: KVM cloud-init and the LXC repair both remove dangling
+`client.conf` Include lines and broken symlinks from `/etc/ssh/ssh_config*` and
+`/etc/ssh/sshd_config*`. Restart an existing KVM once to regenerate its seed.
+
+LXC **Stop / Force Stop / Restart** now verify the container with `lxc-info`
+after every `lxc-stop` attempt (panel `-P` path, legacy default lxcpath, and
+`-f` config form). A graceful stop that leaves the container `RUNNING` is
+automatically escalated to SIGKILL, and the DB is never marked `stopped` while
+the container is still up. Failures are shown in the UI instead of a false
+success.
+
 ### Shared IPv4 via Tailscale (option 15)
 
 Every VM runs on QEMU user-mode (slirp) networking with port forwards, so a

@@ -691,6 +691,9 @@ chpasswd:
 package_update: true
 ${blocks.join('\n')}
 runcmd:
+  - mkdir -p /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d || true
+  - for f in /etc/ssh/ssh_config /etc/ssh/sshd_config; do if [ -f "$f" ]; then sed -i '/client\.conf/d' "$f" 2>/dev/null || true; fi; done
+  - for d in /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d; do for f in "$d"/*.conf; do if [ -L "$f" ] && [ ! -e "$f" ]; then rm -f "$f" 2>/dev/null || true; fi; done; done
   - rm -f /etc/ssh/sshd_config.d/60-cloudimg-settings.conf /etc/ssh/sshd_config.d/10-cloudimg-settings.conf /etc/ssh/sshd_config.d/60-vpanel.conf || true
   - sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config || true
   - sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config || true

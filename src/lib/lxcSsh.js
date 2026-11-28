@@ -63,9 +63,22 @@ function buildLxcSshBootstrap({ sshPort, password = '', username = '', agentScri
     '',
     '# 2) Host keys and the privilege-separation directory. sshd refuses to start',
     '#    without both, and systemd is often not running inside an LXC guest.',
-    'mkdir -p /etc/ssh /run/sshd /var/log',
+    'mkdir -p /etc/ssh /run/sshd /var/log /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d',
     'chmod 0755 /run/sshd',
     ': >> /var/log/vpanel-sshd.log 2>/dev/null || true',
+    // Some images ship an Include pointing at a missing client.conf. OpenSSH
+    // prints "Can't load config file ... client.conf: No such file or directory"
+    // on every invocation, which pollutes the boot log and confuses diagnosis.
+    'for _cfg in /etc/ssh/ssh_config /etc/ssh/sshd_config; do',
+    '  if [ -f "$_cfg" ]; then sed -i \'/client\\.conf/d\' "$_cfg" 2>/dev/null || true; fi',
+    'done',
+    // A glob Include still tries to load a dangling client.conf symlink in the
+    // .d directory, so remove any broken symlink there as well.
+    'for _dir in /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d; do',
+    '  for _f in "$_dir"/*.conf; do',
+    '    if [ -L "$_f" ] && [ ! -e "$_f" ]; then rm -f "$_f" 2>/dev/null || true; fi',
+    '  done',
+    'done',
     'if command -v ssh-keygen >/dev/null 2>&1; then',
     '  ssh-keygen -A >/dev/null 2>&1 || true',
     "  if [ ! -f /etc/ssh/ssh_host_rsa_key ]; then ssh-keygen -q -t rsa -b 2048 -f /etc/ssh/ssh_host_rsa_key -N '' >/dev/null 2>&1 || true; fi",

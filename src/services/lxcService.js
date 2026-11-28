@@ -482,36 +482,72 @@ async function start(vm) {
   return { ok: true };
 }
 
-function stop(vm, force = false) {
+// Every lxc-stop invocation must agree on where the container lives. Try the
+// panel's -P path first, then the legacy default lxcpath (containers started by
+// an older build), then the explicit -f config form. lxc-stop exiting nonzero
+// is not enough: only lxc-info saying "STOPPED" is a real success.
+function stopAttempts(vm, cfgPath, kill) {
   const name = containerName(vm);
+  const flags = kill ? ['-k'] : [];
+  const attempts = [
+    ['-P', lxcPath(vm), '-n', name, ...flags],
+    ['-n', name, ...flags],
+  ];
+  if (cfgPath) attempts.push(['-f', cfgPath, '-n', name, ...flags]);
+  return attempts;
+}
+
+async function tryStop(vm, cfgPath, kill) {
+  let lastError = '';
+  for (const args of stopAttempts(vm, cfgPath, kill)) {
+    let r;
+    try {
+      r = spawnSync('lxc-stop', args, { encoding: 'utf8', timeout: kill ? 20000 : 60000 });
+    } catch (e) {
+      lastError = String((e && e.message) || e);
+      continue;
+    }
+    if (r.status === 0) return { ok: true };
+    lastError = String(r.stderr || (r.error && r.error.message) || ('lxc-stop exited ' + r.status));
+    // "not running" is a success as far as the panel is concerned.
+    if (!isRunning(vm)) return { ok: true };
+  }
+  return { ok: !isRunning(vm), error: lastError };
+}
+
+async function stop(vm, force = false) {
   if (!hasBin('lxc-stop')) return { ok: false, error: 'LXC is not installed on this node' };
+  if (!isRunning(vm)) return { ok: true, already: true };
+
   let cfgPath;
   try { cfgPath = writeConfig(vm); } catch (_) {}
-  const args = ['-n', name];
-  if (force) args.push('-k');       // SIGKILL
-  let r = spawnSync('lxc-stop', lxcArgs(vm, args), { encoding: 'utf8', timeout: force ? 20000 : 60000 });
-  if (r.status !== 0 && cfgPath) {
-    try { r = spawnSync('lxc-stop', ['-f', cfgPath, ...args], { encoding: 'utf8', timeout: force ? 20000 : 60000 }); } catch (_) {}
+
+  let result = await tryStop(vm, cfgPath, force);
+  if (result.ok) return { ...result, forced: !!force };
+
+  // A graceful stop that leaves the container RUNNING is a failure, not a
+  // success. Escalate to SIGKILL so Stop/Force Stop actually work.
+  if (!force) {
+    result = await tryStop(vm, cfgPath, true);
+    if (result.ok) return { ok: true, forced: true };
   }
-  if (r.status !== 0) {
-    // Container registered in the default lxcpath by an older build.
-    try { r = spawnSync('lxc-stop', args, { encoding: 'utf8', timeout: force ? 20000 : 60000 }); } catch (_) {}
-  }
-  if (r.status !== 0) {
-    const err = String(r.stderr || '');
-    // "not running" is a success as far as the panel is concerned.
-    if (!/not running|does not exist|no such container/i.test(err)) {
-      return { ok: false, error: err.slice(0, 300) || ('lxc-stop exited ' + r.status) };
-    }
-  }
-  return { ok: true };
+  return {
+    ok: false,
+    error: result.error || 'Container is still RUNNING after lxc-stop (including forced stop)',
+  };
 }
 
 async function restart(vm) {
-  await stop(vm, false);
+  const stopped = await stop(vm, false);
+  if (!stopped.ok) {
+    return { ok: false, error: 'Could not stop container for restart: ' + stopped.error };
+  }
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline && isRunning(vm)) await sleep(300);
-  if (isRunning(vm)) await stop(vm, true);
+  if (isRunning(vm)) {
+    const killed = await stop(vm, true);
+    if (!killed.ok) return { ok: false, error: 'Could not stop container for restart: ' + killed.error };
+  }
   await sleep(500);
   return start(vm);
 }

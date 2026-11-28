@@ -78,7 +78,9 @@ for (const needed of [
   'Port 25505',
   'PermitRootLogin yes',
   'PasswordAuthentication yes',
-  'mkdir -p /etc/ssh /run/sshd /var/log',
+  'mkdir -p /etc/ssh /run/sshd /var/log /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d',
+  "sed -i '/client\\.conf/d'",
+  '[ -L "$_f" ] && [ ! -e "$_f" ]',
   'ssh-keygen -A',
   'PidFile /run/vpanel-sshd.pid',
   '"$SSHD" -t -f /etc/ssh/sshd_vpanel_config',
@@ -107,6 +109,17 @@ for (const rel of ['../src/services/lxcService.js', '../node-agent/lib/lxc.js'])
   assert(src.includes("sock.once('close', retry)"),
     rel + ' waitForPort must settle on socket close as well as error');
   assert(src.includes('ssh-bootstrap.log'), rel + ' must expose SSH repair output in boot logs');
+
+  // Stop/restart used to trust lxc-stop's exit code and the DB, so a container
+  // that ignored SIGTERM was reported as stopped while still RUNNING.
+  assert(/async function stop(?:Vm)?\(vm, force = false\)/.test(src),
+    rel + ' stop must be async so it can verify the real container state');
+  assert(src.includes('if (!isRunning(vm)) return { ok: true, already: true }'),
+    rel + ' stop must short-circuit only when lxc-info says STOPPED');
+  assert(src.includes('result = await tryStop(vm, cfgPath, true)'),
+    rel + ' stop must escalate to a forced stop');
+  assert(src.includes('ok: false,\n    error: result.error'),
+    rel + ' stop must fail loudly if the container is still RUNNING');
 }
 
 // Opening a terminal must repair an already-running container, not just wait.
@@ -121,4 +134,28 @@ const seedSrc = fs.readFileSync(path.join(__dirname, '../src/services/vmService.
 assert(seedSrc.includes("packages.unshift('openssh-server')"),
   'KVM cloud-init must guarantee openssh-server');
 
-console.log('LXC config / SSH repair regression tests passed.');
+// "Can't load config file ... client.conf: No such file or directory" comes from
+// an Include line / dangling symlink left by some cloud images. Clean it in the
+// guest during cloud-init, not just in the panel-side ssh client.
+for (const rel of ['../src/services/vmService.js', '../node-agent/lib/qemu.js']) {
+  const src = fs.readFileSync(path.join(__dirname, rel), 'utf8');
+  assert(src.includes("sed -i '/client\\.conf/d'"),
+    rel + ' cloud-init must drop dangling client.conf Include lines');
+  assert(src.includes('[ -L "$f" ] && [ ! -e "$f" ]'),
+    rel + ' cloud-init must remove dangling client.conf symlinks');
+}
+assert(agentSrc.includes('const result = await eng.stopVm(vm, force)'),
+  'node agent stop endpoint must await the verified LXC stop');
+assert(seedSrc.includes('const r = await lxcService.stop(vm, force)'),
+  'panel stop must await the verified LXC stop');
+assert(seedSrc.includes("'[lxc] stop vm ' + vm.id + ' failed: ' + r.error"),
+  'panel must report a failed LXC stop instead of marking the DB stopped');
+assert(seedSrc.includes('const r = await lxcService.restart(vm)'),
+  'panel restart must honour the LXC restart result');
+for (const rel of ['../src/routes/webAdmin.js', '../src/routes/webUser.js', '../src/routes/api.js']) {
+  const src = fs.readFileSync(path.join(__dirname, rel), 'utf8');
+  assert(src.includes('r.ok === false') && src.includes('res.status(500)'),
+    rel + ' must show the real stop/restart error to the user');
+}
+
+console.log('LXC config / SSH repair / power-control regression tests passed.');

@@ -1561,6 +1561,9 @@ chpasswd:
 package_update: true
 ${blocks.join('\n')}
 runcmd:
+  - mkdir -p /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d || true
+  - for f in /etc/ssh/ssh_config /etc/ssh/sshd_config; do if [ -f "$f" ]; then sed -i '/client\.conf/d' "$f" 2>/dev/null || true; fi; done
+  - for d in /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d; do for f in "$d"/*.conf; do if [ -L "$f" ] && [ ! -e "$f" ]; then rm -f "$f" 2>/dev/null || true; fi; done; done
   - rm -f /etc/ssh/sshd_config.d/60-cloudimg-settings.conf /etc/ssh/sshd_config.d/10-cloudimg-settings.conf /etc/ssh/sshd_config.d/60-vpanel.conf || true
   - sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config || true
   - sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config || true
@@ -2410,12 +2413,16 @@ async function stop(vm, { user = null, force = false } = {}) {
 
   if (isLxc(vm)) {
     // Host-networking containers are stopped through the lxc CLI; there is no
-    // pidfile to signal.
-    const r = lxcService.stop(vm, force);
+    // pidfile to signal. lxcService verifies lxc-info afterwards: never mark
+    // the DB stopped while the container is still RUNNING.
+    const r = await lxcService.stop(vm, force);
+    if (r && r.ok === false) {
+      logger.warn('[lxc] stop vm ' + vm.id + ' failed: ' + r.error);
+      return { ok: false, error: r.error, status: lxcService.statusOf(vm) };
+    }
     setDbStatus(vm.id, 'stopped');
     logActivity({ user_id: user ? user.id : null, vm_id: vm.id, event: force ? 'vm:kill' : 'vm:stop', details: { virt: 'lxc' } });
     webhooks.emit(vm, 'vm:stop', { id: vm.id, name: vm.name, forced: !!force });
-    if (r && r.ok === false) logger.warn('[lxc] stop vm ' + vm.id + ': ' + r.error);
     return { ok: true, status: 'stopped' };
   }
 
@@ -2465,10 +2472,11 @@ async function restart(vm, user) {
     return { ok: true };
   }
   if (isLxc(vm)) {
-    await lxcService.restart(vm);
+    const r = await lxcService.restart(vm);
+    if (r && r.ok === false) return { ok: false, error: r.error };
     setDbStatus(vm.id, 'running');
     logActivity({ user_id: user ? user.id : null, vm_id: vm.id, event: 'vm:restart', details: { virt: 'lxc' } });
-    return { ok: true };
+    return { ok: true, status: 'running' };
   }
   await stop(vm, { user });
   await new Promise((r) => setTimeout(r, 1500));
@@ -2520,7 +2528,7 @@ async function reinstall(vm, data, user) {
     const entry = (data && data.os ? findEntry(data.os) : null)
       || findEntry(vm.os_type) || osList[0];
     if (!entry) throw new Error('No container template configured — add one in Templates Studio (LXC) first.');
-    try { lxcService.stop(vm, true); } catch (_) {}
+    try { await lxcService.stop(vm, true); } catch (_) {}
     await lxcService.rebuildContainer({ vm, entry, onProgress: (m) => logger.info(`[lxc] reinstall vm ${vm.id}: ${m}`) });
     // Store the same tuple the create path does: os_type is the distro (entry[1]),
     // codename the release (entry[2]). Writing the label here instead made the

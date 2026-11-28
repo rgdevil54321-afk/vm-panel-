@@ -311,15 +311,18 @@ router.post('/servers/:id/power', loadVm('power'), express.json(), async (req, r
       return res.json({ ok: true, status: 'running' });
     }
     if (action === 'stop') {
-      await vmService.stop(req.vm, { user: req.user });
-      return res.json({ ok: true, status: 'stopped' });
+      const r = await vmService.stop(req.vm, { user: req.user });
+      if (r && r.ok === false) return res.status(500).json({ ok: false, error: r.error });
+      return res.json({ ok: true, status: (r && r.status) || 'stopped' });
     }
     if (action === 'kill') {
-      await vmService.stop(req.vm, { user: req.user, force: true });
-      return res.json({ ok: true, status: 'stopped' });
+      const r = await vmService.stop(req.vm, { user: req.user, force: true });
+      if (r && r.ok === false) return res.status(500).json({ ok: false, error: r.error });
+      return res.json({ ok: true, status: (r && r.status) || 'stopped' });
     }
     if (action === 'restart') {
-      await vmService.restart(req.vm, req.user);
+      const r = await vmService.restart(req.vm, req.user);
+      if (r && r.ok === false) return res.status(500).json({ ok: false, error: r.error });
       return res.json({ ok: true, status: 'running' });
     }
     if (action === 'tmate') {

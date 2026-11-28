@@ -165,12 +165,23 @@ router.post('/admin/servers/:id/action', async (req, res) => {
   const { action } = req.body;
   try {
     if (action === 'start') await vmService.start(vm, { user: req.user }), res.json({ ok: true, status: 'running' });
-    // vmService.stop returns {ok,status} on the remote path but a bare {ok} for
-    // a local VM, so reading .status off it produced {"ok":true} with no status
-    // key for local machines while start/restart hardcoded one. Match the rest.
-    else if (action === 'stop') { await vmService.stop(vm, { user: req.user }); res.json({ ok: true, status: 'stopped' }); }
-    else if (action === 'kill') { await vmService.stop(vm, { user: req.user, force: true }); res.json({ ok: true, status: 'stopped' }); }
-    else if (action === 'restart') await vmService.restart(vm, req.user), res.json({ ok: true, status: 'running' });
+    // Stop/restart now verify the real LXC state. A container that is still
+    // RUNNING must be reported to the UI, not silently shown as stopped.
+    else if (action === 'stop') {
+      const r = await vmService.stop(vm, { user: req.user });
+      if (r && r.ok === false) return res.status(500).json({ ok: false, error: r.error });
+      res.json({ ok: true, status: (r && r.status) || 'stopped' });
+    }
+    else if (action === 'kill') {
+      const r = await vmService.stop(vm, { user: req.user, force: true });
+      if (r && r.ok === false) return res.status(500).json({ ok: false, error: r.error });
+      res.json({ ok: true, status: (r && r.status) || 'stopped' });
+    }
+    else if (action === 'restart') {
+      const r = await vmService.restart(vm, req.user);
+      if (r && r.ok === false) return res.status(500).json({ ok: false, error: r.error });
+      res.json({ ok: true, status: 'running' });
+    }
     else if (action === 'delete') res.json(await vmService.remove(vm, req.user));
     else if (action === 'regenpass') {
       const newPass = 'vpn' + Math.random().toString(36).slice(2, 10);

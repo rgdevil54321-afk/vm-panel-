@@ -276,12 +276,18 @@ router.post('/vms/:id/start', loadVm('power'), async (req, res) => {
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 router.post('/vms/:id/stop', loadVm('power'), async (req, res) => {
-  try { await vmService.stop(req.vm, { user: req.user, force: !!req.body.force }); res.json({ ok: true }); }
-  catch (e) { res.status(500).json({ error: e.message }); }
+  try {
+    const r = await vmService.stop(req.vm, { user: req.user, force: !!req.body.force });
+    if (r && r.ok === false) return res.status(500).json({ error: r.error });
+    res.json({ ok: true, status: (r && r.status) || 'stopped' });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 router.post('/vms/:id/restart', loadVm('power'), async (req, res) => {
-  try { await vmService.restart(req.vm, req.user); res.json({ ok: true }); }
-  catch (e) { res.status(500).json({ error: e.message }); }
+  try {
+    const r = await vmService.restart(req.vm, req.user);
+    if (r && r.ok === false) return res.status(500).json({ error: r.error });
+    res.json({ ok: true, status: 'running' });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 router.get(['/vms/:id/status', '/vms/:id/stats'], loadVm(), async (req, res) => {
   try {
