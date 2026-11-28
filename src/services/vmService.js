@@ -1223,7 +1223,9 @@ async function download(url, dest) {
   logger.info(`[vm] downloading ${url}`);
   return new Promise((resolve, reject) => {
     const tmp = dest + '.tmp';
-    const child = spawn('wget', ['-q', '--show-progress', '-O', tmp, url], { stdio: 'inherit' });
+    // Progress output goes to stderr and PM2 files it under pm2-error.log, which
+    // makes a successful download look like a failure. Keep wget fully quiet.
+    const child = spawn('wget', ['-q', '-O', tmp, url], { stdio: 'inherit' });
     child.on('close', (code) => {
       if (code === 0) {
         try {
