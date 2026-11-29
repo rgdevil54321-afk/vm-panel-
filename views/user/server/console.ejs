@@ -541,6 +541,10 @@ body.term-fullscreen #bgOverlay {
   let bootTerm, bootFit;
   let socket = null;
   let connected = false;
+  // Set on disconnect so a reconnect that happened while the user was on
+  // Boot Log/VNC/SSH link still reattaches the terminal tabs when they switch
+  // back. Without this the tabs looked "streaming" but received no data.
+  let needsRejoin = false;
   // True once socket.io has exhausted its own reconnection attempts. While
   // this is set the socket object will never come back on its own, so
   // setupSocket() has to build a fresh one instead of reusing the dead one.
@@ -911,6 +915,7 @@ body.term-fullscreen #bgOverlay {
         } else {
           setState('offline', 'pill-gray');
         }
+        needsRejoin = false;
       } else if (activeTab === 'bootlog') {
         joinBootLog();
       }
@@ -1022,6 +1027,7 @@ body.term-fullscreen #bgOverlay {
 
     socket.on('disconnect', () => {
       connected = false;
+      if (terms.size > 0) needsRejoin = true;
       clearWaitTimer();
       if (activeTab === 'terminal') {
         if (isVmRunning) setState('reconnecting...', 'pill-yellow');
@@ -1437,6 +1443,13 @@ body.term-fullscreen #bgOverlay {
       if (terms.size === 0) {
         if (isVmRunning) window.newTerminal();
         else setState('offline', 'pill-gray');
+      } else if (needsRejoin && connected) {
+        // The socket reconnected while another tab was active; reattach every
+        // existing terminal now, otherwise its input is silently rejected by
+        // the server (the session was detached on disconnect).
+        needsRejoin = false;
+        for (const sid of Array.from(terms.keys())) doJoin(sid, true);
+        activateSession(activeSid || Array.from(terms.keys())[0]);
       } else {
         activateSession(activeSid || Array.from(terms.keys())[0]);
       }

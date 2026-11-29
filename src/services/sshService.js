@@ -175,7 +175,8 @@ async function shellStreamWithRetry(vm, { maxRetries = 30, retryDelay = 1500, re
   let lastErr;
   let attempt = 0;
   for (;;) {
-    if (!shouldContinue()) {
+    // Callers may check live state on a remote node, which is async.
+    if (!(await shouldContinue())) {
       throw new Error('Connection cancelled');
     }
     if (deadline && Date.now() >= deadline) {

@@ -113,7 +113,9 @@ async function createBootLogStream(vm, { onData, onError, onClose, pollInterval 
       const buf = Buffer.alloc(st.size - offset);
       try { fs.readSync(fd, buf, 0, buf.length, offset); }
       finally { fs.closeSync(fd); }
-      const text = buf.toString('utf8');
+      // A live Clear on an old QEMU session leaves NUL-filled sparse space.
+      // Strip it so xterm does not try to render it as control characters.
+      const text = buf.toString('utf8').replace(/\0/g, '');
       offsets.set(filePath, st.size);
       onDone(st.size);
       if (text && onChunk) onChunk(entry.label ? `\n[${entry.label}] ${text}` : text);

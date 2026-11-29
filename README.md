@@ -178,6 +178,24 @@ proxy limit, which used to cut the operation off mid-work and leave the terminal
 stuck. Shared sshx terminals also ignore the host's `ssh_config`, preventing a
 dangling `client.conf` Include from printing into the guest terminal.
 
+For remote VMs the **node agent's live status** is now queried before Start,
+console join, terminal retries and terminal cleanup. A stale DB row saying
+`running` no longer blocks a real start or leaves a dead terminal open after the
+node or guest went away. Remote Stop also fails loudly when the owning node is
+missing instead of writing a false `stopped` status. On agent boot, LXC records
+are no longer sent through the QEMU autostart engine (which used to create a
+disk image and steal the container's SSH port); autostart errors are logged.
+
+Boot logs are safer too: QEMU writes the serial log in append mode, so Start
+keeps its session header and Clear no longer leaves NUL-filled sparse space.
+NUL bytes from older sessions are stripped from live reads/tails. Generated
+cloud-init YAML now quotes every dynamic scalar, and user-supplied
+`cloudinit_userdata` is merged (its `runcmd`/`packages` entries are appended)
+instead of being allowed to override the panel's SSH repair. LXC SSH readiness
+requires an `SSH-2.0-` banner, so an unrelated listener on the port is not
+mistaken for sshd. Finally, terminal tabs reattach automatically when the socket
+reconnects while another tab was active.
+
 ### Shared IPv4 via Tailscale (option 15)
 
 Every VM runs on QEMU user-mode (slirp) networking with port forwards, so a

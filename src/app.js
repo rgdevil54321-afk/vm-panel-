@@ -188,13 +188,15 @@ function closeSession(session, reason) {
   }
 }
 
-function gcTerminalSessions() {
+async function gcTerminalSessions() {
   const now = Date.now();
   for (const [vmId, m] of Array.from(terminalSessions.entries())) {
     let running = false;
     try {
       const vm = vmService.getVm(vmId);
-      running = vm ? vmService.isRunning(vm) : false;
+      // Remote VMs must be checked on their node: the DB row can still say
+      // "running" long after the agent or guest died.
+      running = vm ? (await vmService.resolveStatus(vm)) === 'running' : false;
     } catch (_) { running = false; }
     for (const session of Array.from(m.values())) {
       const idle = now - session.lastActivity;
@@ -205,7 +207,7 @@ function gcTerminalSessions() {
     if (m.size === 0) terminalSessions.delete(vmId);
   }
 }
-setInterval(gcTerminalSessions, 30 * 1000).unref();
+setInterval(() => { gcTerminalSessions().catch(() => {}); }, 30 * 1000).unref();
 
 function attachConsoleSocket(io) {
   io.use((socket, next) => {
@@ -258,7 +260,9 @@ function attachConsoleSocket(io) {
         socket.emit('console:error', 'Access denied or server not found');
         return;
       }
-      if (!vmService.isRunning(vm)) {
+      // A stale DB "running" flag must not hide a remote VM that died on its
+      // node: the agent is the source of truth for remote live state.
+      if ((await vmService.resolveStatus(vm)) !== 'running') {
         socket.emit('console:offline');
         return;
       }
@@ -368,7 +372,8 @@ function attachConsoleSocket(io) {
             socket.emit('console:waiting', { error: (err && err.message) ? err.message : String(err), deadline, total: waitBudgetMs, sessionId: sid });
           }
         },
-        shouldContinue: () => socket.connected && socket.data.pendingJoins.has(joinToken) && vmService.isRunning(vm),
+        shouldContinue: async () => socket.connected && socket.data.pendingJoins.has(joinToken)
+          && (await vmService.resolveStatus(vm)) === 'running',
       })
         .then(({ conn, stream }) => {
           if (!socket.connected || !socket.data.pendingJoins.has(joinToken)) {

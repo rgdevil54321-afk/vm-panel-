@@ -515,7 +515,18 @@ function waitForPort(port, timeoutMs) {
       if (Date.now() >= deadline) return finish(false);
       const sock = net.connect({ host: '127.0.0.1', port });
       sock.setTimeout(Math.min(2000, Math.max(250, deadline - Date.now())), () => sock.destroy());
-      sock.once('connect', () => { sock.destroy(); finish(true); });
+      let banner = '';
+      // A completed TCP connect is not proof of sshd: a stale listener or a
+      // stray QEMU hostfwd can own this port. OpenSSH sends its version banner
+      // immediately, so require it before declaring the container SSH-ready.
+      sock.on('data', (chunk) => {
+        if (settled) return;
+        banner += chunk.toString('utf8', 0, 256);
+        if (/(^|\n)SSH-2\.0-/.test(banner)) {
+          sock.destroy();
+          finish(true);
+        }
+      });
       sock.once('error', retry);
       sock.once('close', retry);
     };

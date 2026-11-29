@@ -473,7 +473,11 @@ function buildQemuArgs(vm) {
   }
 
   args.push(
-    '-serial', `file:${path.join(dir, 'boot.log')}`,
+    // Plain `-serial file:` opens with O_TRUNC: it deleted the session header
+    // appended before spawn, and a live Clear left NUL holes when QEMU kept
+    // writing at its old offset. append=on keeps both cases clean.
+    '-chardev', `file,id=vpanel-serial,path=${path.join(dir, 'boot.log')},append=on`,
+    '-serial', 'chardev:vpanel-serial',
     '-vga', 'std',
     '-pidfile', path.join(dir, 'qemu.pid'),
     '-qmp', `unix:${path.join(dir, 'qmp.sock')},server,nowait`,
@@ -481,6 +485,13 @@ function buildQemuArgs(vm) {
   );
 
   return args;
+}
+
+// Older QEMU sessions opened boot.log without O_APPEND. Clearing the file while
+// they ran left sparse NUL bytes before the next write; never emit those into
+// the browser/xterm stream.
+function cleanBootText(value) {
+  return String(value == null ? '' : value).replace(/\0/g, '');
 }
 
 function getBootLog(vm) {
@@ -523,13 +534,13 @@ function getBootLog(vm) {
     const qemuLog = path.join(dir, 'qemu.log');
     if (fs.existsSync(bootLog)) {
       try {
-        const data = fs.readFileSync(bootLog, 'utf8');
+        const data = cleanBootText(fs.readFileSync(bootLog, 'utf8'));
         if (data && data.trim()) content += data;
       } catch (_) {}
     }
     if (fs.existsSync(qemuLog)) {
       try {
-        const qdata = fs.readFileSync(qemuLog, 'utf8');
+        const qdata = cleanBootText(fs.readFileSync(qemuLog, 'utf8'));
         if (qdata && qdata.trim()) {
           content = (content ? content + '\n\n=== QEMU System Output ===\n' : '') + qdata;
         }
@@ -552,7 +563,7 @@ async function getBootLogAsync(vm) {
       const text = typeof data === 'string'
         ? data
         : (data && (data.log || data.bootlog || data.text));
-      if (typeof text === 'string' && text.trim()) return text;
+      if (typeof text === 'string' && text.trim()) return cleanBootText(text);
     } catch (e) {
       logger.warn(`[bootlog] node read failed for vm ${vm.id}: ${e.message}`);
     }
@@ -1437,6 +1448,56 @@ async function applyNeofetchSpoof(vm) {
   return { ok: true };
 }
 
+// cloud-init seeds are plain YAML. Dynamic values must be quoted: a command
+// like `echo "a: b"` or a value containing ` #` would otherwise turn a runcmd
+// into a mapping or truncate it as a comment. User-supplied userdata used to be
+// appended verbatim, so a second top-level `runcmd:`/`packages:` silently
+// replaced the panel's own SSH repair. Merge those lists and drop the other
+// keys the panel owns instead of letting them override generated config.
+function yamlScalar(value) {
+  return JSON.stringify(String(value == null ? '' : value));
+}
+
+function splitCloudinitUserdata(raw) {
+  const lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
+  const owned = new Set([
+    'runcmd', 'packages', 'write_files', 'chpasswd', 'users', 'hostname',
+    'ssh_pwauth', 'disable_root', 'output', 'package_update', 'timezone',
+    'locale', 'network', 'network_config', 'bootcmd', 'power_state',
+  ]);
+  const unquote = (value) => {
+    const v = String(value).trim();
+    if (v.length >= 2 && ((v[0] === '"' && v[v.length - 1] === '"') || (v[0] === "'" && v[v.length - 1] === "'"))) {
+      return v.slice(1, -1);
+    }
+    return v;
+  };
+  const result = { packages: [], runcmds: [], other: '' };
+  const kept = [];
+  let block = null;
+  for (const line of lines) {
+    const m = /^([A-Za-z0-9_-]+)\s*:/.exec(line);
+    if (m) {
+      const key = m[1].toLowerCase();
+      if (key === 'runcmd' || key === 'packages') { block = key; continue; }
+      block = owned.has(key) ? 'drop' : null;
+      if (block === 'drop') continue;
+    }
+    if (block === 'runcmd' || block === 'packages') {
+      const item = /^\s+-\s+(.+)$/.exec(line);
+      if (item) {
+        const value = unquote(item[1]);
+        if (value) (block === 'packages' ? result.packages : result.runcmds).push(value);
+      }
+      continue;
+    }
+    if (block === 'drop') continue;
+    kept.push(line);
+  }
+  result.other = kept.join('\n').trim();
+  return result;
+}
+
 function writeSeed(vm) {
   const dir = vmDir(vm);
   // stdout is null when the openssl binary is missing; guard so start() reports it cleanly
@@ -1445,18 +1506,23 @@ function writeSeed(vm) {
   // ---- Optional advanced cloud-init blocks ----
   const blocks = [];
   const tz = String(vm.timezone || '').trim();
-  if (tz) blocks.push(`timezone: ${tz}`);
+  if (tz) blocks.push(`timezone: ${yamlScalar(tz)}`);
   const loc = String(vm.locale || '').trim();
-  if (loc) blocks.push(`locale: ${loc}`);
+  if (loc) blocks.push(`locale: ${yamlScalar(loc)}`);
 
   let packages = [];
   try { packages = JSON.parse(vm.cloudinit_packages || '[]'); } catch (_) { packages = []; }
+  if (!Array.isArray(packages)) packages = [];
+  const userParts = splitCloudinitUserdata(vm.cloudinit_userdata);
+  for (const p of userParts.packages) {
+    if (!packages.some((x) => String(x).trim().toLowerCase() === p.toLowerCase())) packages.push(p);
+  }
   // Terminals dial guest sshd. Guarantee it in the cloud-init package list even
   // for a stripped custom image, instead of hoping the base image shipped it.
   if (!packages.some((p) => String(p).trim().toLowerCase() === 'openssh-server')) {
     packages.unshift('openssh-server');
   }
-  blocks.push(`packages:\n${packages.map((p) => '  - ' + p).join('\n')}`);
+  blocks.push(`packages:\n${packages.map((p) => '  - ' + yamlScalar(String(p).trim())).join('\n')}`);
 
   const writeFiles = [{
     path: '/etc/ssh/sshd_config.d/00-vpanel.conf',
@@ -1509,11 +1575,11 @@ function writeSeed(vm) {
     const dns = ['1.1.1.1', '8.8.8.8'];
     if (mode !== 'ipv6' && v4) {
       addresses.push(`"${v4}/${v4prefix}"`);
-      if (v4gw) routes.push(`      - to: default\n        via: ${v4gw}\n        metric: 256`);
+      if (v4gw) routes.push(`      - to: default\n        via: ${yamlScalar(v4gw)}\n        metric: 256`);
     }
     if ((mode === 'ipv6' || mode === 'dual') && v6) {
       addresses.push(`"${v6}/${v6prefix}"`);
-      if (v6gw) routes.push(`      - to: "::/0"\n        via: ${v6gw}\n        metric: 256`);
+      if (v6gw) routes.push(`      - to: "::/0"\n        via: ${yamlScalar(v6gw)}\n        metric: 256`);
       dns.push('2606:4700:4700::1111', '2606:4700:4700::1001');
     }
     networkConfig = `version: 2
@@ -1564,13 +1630,14 @@ ${routes.join('\n')}
   }
   if (writeFiles.length) {
     blocks.push(`write_files:\n${writeFiles.map((f) =>
-      `  - path: ${f.path}\n    owner: root:root\n    permissions: '${f.permissions}'\n    content: |\n${String(f.content).split('\n').map((l) => '      ' + l).join('\n')}`
+      `  - path: ${yamlScalar(f.path)}\n    owner: root:root\n    permissions: ${yamlScalar(f.permissions)}\n    content: |\n${String(f.content).split('\n').map((l) => '      ' + l).join('\n')}`
     ).join('\n')}`);
   }
 
   const runcmds = [];
   let commands = [];
   try { commands = JSON.parse(vm.cloudinit_commands || '[]'); } catch (_) { commands = []; }
+  if (!Array.isArray(commands)) commands = [];
   for (const c of commands) if (c) runcmds.push(String(c));
   if (ov.spoofOn) {
     runcmds.push('chmod +x /usr/local/bin/venlix-fetch || true');
@@ -1584,41 +1651,48 @@ ${routes.join('\n')}
     const b64 = Buffer.from(startupScript, 'utf8').toString('base64');
     runcmds.push(`echo '${b64}' | base64 -d > /usr/local/bin/vpanel-firstboot && chmod 755 /usr/local/bin/vpanel-firstboot && /usr/local/bin/vpanel-firstboot`);
   }
-  const userData = String(vm.cloudinit_userdata || '').trim();
+  // User runcmd entries are merged into the generated list instead of being
+  // allowed to add a second top-level `runcmd:` that replaces the SSH repair.
+  for (const c of userParts.runcmds) runcmds.push(c);
+
+  const seedRuncmds = [
+    'mkdir -p /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d || true',
+    `for f in /etc/ssh/ssh_config /etc/ssh/sshd_config; do if [ -f "$f" ]; then sed -i '/client\\.conf/d' "$f" 2>/dev/null || true; fi; done`,
+    'for d in /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d; do for f in "$d"/*.conf; do if [ -L "$f" ] && [ ! -e "$f" ]; then rm -f "$f" 2>/dev/null || true; fi; done; done',
+    'rm -f /etc/ssh/sshd_config.d/60-cloudimg-settings.conf /etc/ssh/sshd_config.d/10-cloudimg-settings.conf /etc/ssh/sshd_config.d/60-vpanel.conf || true',
+    `sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config || true`,
+    `sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config || true`,
+    `sed -i 's/^KbdInteractiveAuthentication.*/KbdInteractiveAuthentication yes/' /etc/ssh/sshd_config || true`,
+    '(command -v sshd >/dev/null 2>&1 || apt-get install -y openssh-server >/dev/null 2>&1) || true',
+    'systemctl enable ssh 2>/dev/null || systemctl enable sshd 2>/dev/null || true',
+    'systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || true',
+    ...agentSeedPayload(vm),
+    ...runcmds,
+  ];
+  const passLine = String(vm.password || '').replace(/[\r\n]/g, '');
 
   const seedUserData = `#cloud-config
 output:
   all: '| tee -a /dev/ttyS0 /dev/console'
-hostname: ${vm.hostname || vm.name}
+hostname: ${yamlScalar(vm.hostname || vm.name)}
 ssh_pwauth: true
 disable_root: false
 users:
-  - name: ${vm.username}
+  - name: ${yamlScalar(vm.username)}
     sudo: ALL=(ALL) NOPASSWD:ALL
     shell: /bin/bash
     lock_passwd: false
-    passwd: ${passHash}
+    passwd: ${yamlScalar(passHash)}
 chpasswd:
   list: |
-    root:${vm.password}
-    ${vm.username}:${vm.password}
+    root:${passLine}
+    ${vm.username}:${passLine}
   expire: false
 package_update: true
 ${blocks.join('\n')}
 runcmd:
-  - mkdir -p /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d || true
-  - for f in /etc/ssh/ssh_config /etc/ssh/sshd_config; do if [ -f "$f" ]; then sed -i '/client\.conf/d' "$f" 2>/dev/null || true; fi; done
-  - for d in /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d; do for f in "$d"/*.conf; do if [ -L "$f" ] && [ ! -e "$f" ]; then rm -f "$f" 2>/dev/null || true; fi; done; done
-  - rm -f /etc/ssh/sshd_config.d/60-cloudimg-settings.conf /etc/ssh/sshd_config.d/10-cloudimg-settings.conf /etc/ssh/sshd_config.d/60-vpanel.conf || true
-  - sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config || true
-  - sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config || true
-  - sed -i 's/^KbdInteractiveAuthentication.*/KbdInteractiveAuthentication yes/' /etc/ssh/sshd_config || true
-  - (command -v sshd >/dev/null 2>&1 || apt-get install -y openssh-server >/dev/null 2>&1) || true
-  - systemctl enable ssh 2>/dev/null || systemctl enable sshd 2>/dev/null || true
-  - systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || true
-${agentSeedPayload(vm).map((c) => '  - ' + c).join('\n')}
-${runcmds.map((c) => '  - ' + c).join('\n')}
-${userData ? '\n# === User-supplied cloud-init (appended verbatim) ===\n' + userData : ''}
+${seedRuncmds.map((c) => '  - ' + yamlScalar(c)).join('\n')}
+${userParts.other ? '\n# === User-supplied cloud-init (non-conflicting keys) ===\n' + userParts.other : ''}
 `;
   fs.writeFileSync(path.join(dir, 'user-data'), seedUserData);
   // Include a content hash in the instance-id so cloud-init re-runs its
@@ -1627,7 +1701,7 @@ ${userData ? '\n# === User-supplied cloud-init (appended verbatim) ===\n' + user
   const seedRev = crypto.createHash('sha1').update(seedUserData).digest('hex').slice(0, 10);
   fs.writeFileSync(
     path.join(dir, 'meta-data'),
-    `instance-id: iid-${vm.uuid || vm.name}-${seedRev}\nlocal-hostname: ${vm.hostname || vm.name}\n`
+    `instance-id: ${yamlScalar(`iid-${vm.uuid || vm.name}-${seedRev}`)}\nlocal-hostname: ${yamlScalar(vm.hostname || vm.name)}\n`
   );
   if (networkConfig) {
     fs.writeFileSync(path.join(dir, 'network-config'), `#cloud-config\n${networkConfig}`);
@@ -2297,7 +2371,11 @@ async function syncSeedToNode(node, vm) {
 }
 
 async function start(vm, { user = null } = {}) {
-  if (isRunning(vm)) return { ok: true, message: 'already running', status: 'running' };
+  // A remote VM's DB row can still say "running" after a node reboot or an
+  // out-of-band QEMU/LXC death. Ask the node before declaring it already up.
+  if ((await resolveStatus(vm)) === 'running') {
+    return { ok: true, message: 'already running', status: 'running' };
+  }
 
   if (vm.suspended_at && (!user || (user.role !== 'admin' && !user.root_admin))) {
     throw new Error('This VM is suspended because its plan requirement was not met. Restore your plan (invites / boost / renewal) to continue.');
@@ -2445,12 +2523,13 @@ async function start(vm, { user = null } = {}) {
 async function stop(vm, { user = null, force = false } = {}) {
   if (isRemoteVm(vm)) {
     const node = remoteNodeFor(vm);
-    if (node) {
-      try {
-        await nodeRegistry.stopVmOnNode(node, vm, force);
-      } catch (e) {
-        throw new Error('Node stop failed: ' + e.message);
-      }
+    // Same rule as start/restart: never write "stopped" when we never asked
+    // the owning node to stop anything.
+    if (!node) throw new Error('Node not found for this VM');
+    try {
+      await nodeRegistry.stopVmOnNode(node, vm, force);
+    } catch (e) {
+      throw new Error('Node stop failed: ' + e.message);
     }
     setDbStatus(vm.id, 'stopped');
     logActivity({ user_id: user ? user.id : null, vm_id: vm.id, event: force ? 'vm:kill' : 'vm:stop' });
@@ -3271,7 +3350,7 @@ async function setUserVmsUnsuspended(userId) {
 
 module.exports = {
   VM_DIR, vmDir, dbVms, getVm, create, start, stop, restart, remove, update,
-  resizeDisk, isRunning, isRemoteVm, statusOf, serializeVm, canAccess, isOwnerOrAdmin,
+  resizeDisk, isRunning, isRemoteVm, statusOf, resolveStatus, serializeVm, canAccess, isOwnerOrAdmin,
   SUBUSER_PERMS, OWNER, sanitizeSubuserPerms, allocPort, allocVncPort, allocAgentPort,
     parseForwards, usage, uptimeSeconds, memUsage, cpuUsage, diskActualUsage, liveStats, liveStatsRemote, totalDiskUsage, startOnBootAll, getOsList, getBootLog, getBootLogAsync, ensureImage, clearBootLog, hasKvm, transferOwner, applyNeofetchSpoof,
     // ---- virtualization -----------------------------------------------------

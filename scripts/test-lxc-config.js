@@ -141,7 +141,7 @@ assert(seedSrc.includes("packages.unshift('openssh-server')"),
 // guest during cloud-init, not just in the panel-side ssh client.
 for (const rel of ['../src/services/vmService.js', '../node-agent/lib/qemu.js']) {
   const src = fs.readFileSync(path.join(__dirname, rel), 'utf8');
-  assert(src.includes("sed -i '/client\\.conf/d'"),
+  assert(src.includes("sed -i '/client\\\\.conf/d'"),
     rel + ' cloud-init must drop dangling client.conf Include lines');
   assert(src.includes('[ -L "$f" ] && [ ! -e "$f" ]'),
     rel + ' cloud-init must remove dangling client.conf symlinks');
@@ -197,4 +197,85 @@ assert(nodeRegSrc.includes('/restart`, timeout: 300000'), 'remote restart must a
 assert(nodeRegSrc.includes('/ssh/repair`, body: \'{}\', timeout: 400000'),
   'remote SSH repair must not be cut off while apt is still running');
 
-console.log('LXC/KVM config, SSH, power-control and terminal regression tests passed.');
+// A remote DB row can still say "running" after the node/guest died. Live state
+// must come from the agent before Start, console join, retries and GC act.
+assert(seedSrc.includes('statusOf, resolveStatus, serializeVm'),
+  'vmService must export resolveStatus');
+assert(seedSrc.includes("if ((await resolveStatus(vm)) === 'running')"),
+  'panel start must not trust a stale remote DB status');
+assert(appSrc.includes("if ((await vmService.resolveStatus(vm)) !== 'running')"),
+  'console:join must check live remote state before going offline');
+assert(appSrc.includes('(await vmService.resolveStatus(vm)) === \'running\''),
+  'terminal retry must stop when the remote VM really dies');
+assert(appSrc.includes('gcTerminalSessions().catch'),
+  'terminal GC must be async so it can query remote nodes');
+const sshServiceSrc = fs.readFileSync(path.join(__dirname, '../src/services/sshService.js'), 'utf8');
+assert(sshServiceSrc.includes('if (!(await shouldContinue()))'),
+  'ssh retry loop must allow an async live-status check');
+
+// LXC records must never be handed to the QEMU autostart engine.
+assert(qemuSrc.includes("String(vm.virt_type || '').toLowerCase() === 'lxc'"),
+  'QEMU autostart must skip LXC records');
+assert(qemuSrc.includes('autostart vm ') && qemuSrc.includes('result.ok === false'),
+  'QEMU autostart failures must be logged instead of silently swallowed');
+
+// A missing node must never become a false "stopped" DB status.
+assert(seedSrc.includes("if (!node) throw new Error('Node not found for this VM');"),
+  'remote stop must fail when the owning node is missing');
+
+// QEMU's serial file chardev used to truncate boot.log, erasing the session
+// header; without O_APPEND a live Clear produced NUL-filled sparse files.
+for (const rel of ['../src/services/vmService.js', '../node-agent/lib/qemu.js']) {
+  const src = fs.readFileSync(path.join(__dirname, rel), 'utf8');
+  assert(src.includes('append=on') && src.includes('chardev:vpanel-serial'),
+    rel + ' must write serial boot logs in append mode');
+  assert(src.includes('function cleanBootText(value)'),
+    rel + ' must strip NUL holes from old boot logs');
+  assert(src.includes('function yamlScalar(value)') && src.includes('function splitCloudinitUserdata(raw)'),
+    rel + ' must quote YAML scalars and merge user cloud-init lists');
+  assert(src.includes('hostname: ${yamlScalar('),
+    rel + ' must quote the generated hostname');
+  assert(src.includes('for (const c of userParts.runcmds) runcmds.push(c);'),
+    rel + ' must merge user runcmd entries instead of allowing duplicate keys');
+  assert(src.includes('runcmd:\n${seedRuncmds.map'),
+    rel + ' must render one quoted runcmd list');
+}
+assert(bootLogSrc.includes("replace(/\\0/g, '')"),
+  'boot log tail must not emit NUL bytes into the browser');
+
+// Exercise the YAML helpers with values that used to break the seed: a colon
+// and a '#' in a command, plus user data with duplicate runcmd/packages keys.
+const yamlHelpers = [];
+for (const rel of ['../src/services/vmService.js', '../node-agent/lib/qemu.js']) {
+  const src = fs.readFileSync(path.join(__dirname, rel), 'utf8');
+  const a = src.indexOf('function yamlScalar(value)');
+  const b = src.indexOf('function writeSeed(vm)');
+  const helpers = new Function(src.slice(a, b) + '; return { yamlScalar, splitCloudinitUserdata };')();
+  const sample = '#cloud-config\nruncmd:\n  - echo "a: b" # tricky\npackages:\n  - htop\nhostname: evil\nnpm:\n  packages: [x]\n';
+  const merged = helpers.splitCloudinitUserdata(sample);
+  assert.deepStrictEqual(merged.packages, ['htop'], rel + ' must merge user packages');
+  assert.deepStrictEqual(merged.runcmds, ['echo "a: b" # tricky'], rel + ' must merge user commands');
+  assert(!merged.other.includes('hostname: evil') && merged.other.includes('npm:'),
+    rel + ' must drop conflicting top-level keys but keep unrelated user config');
+  assert.strictEqual(helpers.yamlScalar('echo "a: b" # x'), '"echo \\"a: b\\" # x"',
+    rel + ' must quote colon/hash scalars for YAML');
+  yamlHelpers.push(merged);
+}
+assert.deepStrictEqual(yamlHelpers[0], yamlHelpers[1],
+  'panel and node agent must build cloud-init seeds from user data identically');
+
+// TCP connect alone is not SSH: require the OpenSSH banner on LXC ports.
+for (const rel of ['../src/services/lxcService.js', '../node-agent/lib/lxc.js']) {
+  const src = fs.readFileSync(path.join(__dirname, rel), 'utf8');
+  assert(src.includes('/(^|\\n)SSH-2\\.0-/.test(banner)'),
+    rel + ' SSH readiness must verify the SSH banner, not just a TCP connect');
+}
+
+// A reconnect while another tab is active must reattach terminal tabs on switch.
+const consoleSrc = fs.readFileSync(path.join(__dirname, '../views/user/server/console.ejs'), 'utf8');
+assert(consoleSrc.includes('if (terms.size > 0) needsRejoin = true;'),
+  'terminal tabs must be marked for rejoin on socket disconnect');
+assert(consoleSrc.includes('} else if (needsRejoin && connected) {'),
+  'switching back to Terminal must reattach detached sessions');
+
+console.log('LXC/KVM config, SSH, power-control, boot-log and terminal regression tests passed.');
