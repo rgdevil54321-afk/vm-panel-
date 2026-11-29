@@ -574,13 +574,58 @@ function clearBootLog(vm) {
   }
 }
 
+// A pidfile alone is not proof of identity: the pid may be recycled onto an
+// unrelated process, or the file may be missing while QEMU is still alive.
+// Both cases broke Start/Stop/terminal (either we killed an innocent process,
+// or we launched a second QEMU on ports that were already held).
+function isQemuPid(pid) {
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('qemu-system-x86_64');
+  } catch (_) {
+    return false;
+  }
+}
+
+function pidFromProc(vm) {
+  const disk = path.join(vmDir(vm), 'disk.qcow2');
+  let entries;
+  try { entries = fs.readdirSync('/proc'); } catch (_) { return null; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    let cmd;
+    try { cmd = fs.readFileSync(path.join('/proc', name, 'cmdline'), 'utf8'); } catch (_) { continue; }
+    if (cmd.includes('qemu-system-x86_64') && cmd.includes(disk)) return parseInt(name, 10);
+  }
+  return null;
+}
+
 function pidOf(vm) {
   const file = path.join(vmDir(vm), 'qemu.pid');
   try {
     const pid = parseInt(fs.readFileSync(file, 'utf8').trim(), 10);
-    if (pid > 0) return pid;
+    if (pid > 0 && isQemuPid(pid)) return pid;
   } catch (_) {}
-  return null;
+  return pidFromProc(vm);
+}
+
+function portIsListening(port) {
+  return new Promise((resolve) => {
+    if (!port) return resolve(false);
+    const net = require('net');
+    const server = net.createServer();
+    server.once('error', () => resolve(true));
+    server.once('listening', () => server.close(() => resolve(false)));
+    try { server.listen(port, '127.0.0.1'); } catch (_) { resolve(true); }
+  });
+}
+
+async function waitPortFree(port, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await portIsListening(port))) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return !(await portIsListening(port));
 }
 
 function isRunning(vm) {
@@ -2276,15 +2321,16 @@ async function start(vm, { user = null } = {}) {
     } catch (e) {
       logger.warn('[vm] seed sync to node failed (continuing): ' + e.message);
     }
+    let res;
     try {
-      await nodeRegistry.startVmOnNode(node, vm);
+      res = await nodeRegistry.startVmOnNode(node, vm);
     } catch (e) {
       throw new Error('Node start failed: ' + e.message);
     }
     setDbStatus(vm.id, 'running');
     logActivity({ user_id: user ? user.id : null, vm_id: vm.id, event: 'vm:start', details: { node: node.name } });
     webhooks.emit(vm, 'vm:start', { id: vm.id, name: vm.name, node: node.name });
-    return { ok: true, status: 'running' };
+    return { ok: true, status: 'running', warning: res && res.warning };
   }
 
   // Self-heal a missing KVM disk. Containers have no qcow2 image and skip this.
@@ -2426,11 +2472,13 @@ async function stop(vm, { user = null, force = false } = {}) {
     return { ok: true, status: 'stopped' };
   }
 
-  const pid = pidOf(vm);
+  let pid = pidOf(vm);
   if (!pid) {
+    try { fs.unlinkSync(path.join(vmDir(vm), 'qemu.pid')); } catch (_) {}
     setDbStatus(vm.id, 'stopped');
     return { ok: true, message: 'not running' };
   }
+  const nap = () => new Promise((r) => setTimeout(r, 200));
   try {
     process.kill(pid, force ? 'SIGKILL' : 'SIGTERM');
     if (!force) {
@@ -2438,19 +2486,46 @@ async function stop(vm, { user = null, force = false } = {}) {
       // the whole event loop for up to 5s, stalling every socket.io session,
       // HTTP request and the node heartbeat. stop() is already async.
       const end = Date.now() + 5000;
-      while (Date.now() < end && isRunning(vm)) {
-        await new Promise((r) => setTimeout(r, 200));
-      }
+      while (Date.now() < end && isRunning(vm)) await nap();
     }
-    if (isRunning(vm)) process.kill(pid, 'SIGKILL');
+    if (isRunning(vm)) {
+      // The pidfile may have gone stale while we waited; find the live daemon
+      // by its disk path before escalating.
+      pid = pidOf(vm) || pid;
+      process.kill(pid, 'SIGKILL');
+      const end = Date.now() + 5000;
+      while (Date.now() < end && isRunning(vm)) await nap();
+    }
   } catch (e) {
     logger.warn('[vm] stop error: ' + e.message);
+  }
+  // Last resort: a daemon re-forked under a different pid, or the pidfile was
+  // deleted while QEMU kept running. Never leave it holding ssh/agent ports.
+  const survivor = pidFromProc(vm);
+  if (survivor) {
+    try { process.kill(survivor, 'SIGKILL'); } catch (_) {}
+    const end = Date.now() + 5000;
+    while (Date.now() < end && isRunning(vm)) await nap();
+  }
+  const ports = [vm.ssh_port, vm.agent_port].filter(Boolean);
+  for (const p of ports) await waitPortFree(p, 5000);
+
+  if (isRunning(vm)) {
+    logger.warn('[vm] stop vm ' + vm.id + ': QEMU is still RUNNING after SIGKILL');
+    return { ok: false, error: 'QEMU is still RUNNING after stop (including SIGKILL)', status: 'running' };
+  }
+  const stuck = [];
+  for (const p of ports) if (await portIsListening(p)) stuck.push(p);
+  if (stuck.length) {
+    const err = 'QEMU stopped but port(s) ' + stuck.join(', ') + ' are still held by another process';
+    logger.warn('[vm] stop vm ' + vm.id + ': ' + err);
+    return { ok: false, error: err, status: 'stopped' };
   }
   try { fs.unlinkSync(path.join(vmDir(vm), 'qemu.pid')); } catch (_) {}
   setDbStatus(vm.id, 'stopped');
   logActivity({ user_id: user ? user.id : null, vm_id: vm.id, event: force ? 'vm:kill' : 'vm:stop' });
   webhooks.emit(vm, 'vm:stop', { id: vm.id, name: vm.name, forced: !!force });
-  return { ok: true };
+  return { ok: true, status: 'stopped' };
 }
 
 async function restart(vm, user) {
@@ -2462,23 +2537,35 @@ async function restart(vm, user) {
     } catch (e) {
       logger.warn('[vm] seed sync to node failed (continuing): ' + e.message);
     }
+    let res;
     try {
-      await nodeRegistry.restartVmOnNode(node, vm);
+      res = await nodeRegistry.restartVmOnNode(node, vm);
     } catch (e) {
       throw new Error('Node restart failed: ' + e.message);
     }
     setDbStatus(vm.id, 'running');
     logActivity({ user_id: user ? user.id : null, vm_id: vm.id, event: 'vm:restart' });
-    return { ok: true };
+    return { ok: true, status: 'running', warning: res && res.warning };
   }
   if (isLxc(vm)) {
-    const r = await lxcService.restart(vm);
-    if (r && r.ok === false) return { ok: false, error: r.error };
+    let r;
+    try {
+      r = await lxcService.restart(vm);
+    } catch (e) {
+      // Same as start(): the container is up, only sshd is not ready yet. Keep
+      // the DB running so the terminal can join and finish the repair.
+      if (!/sshd did not become reachable/i.test(String((e && e.message) || e))) throw e;
+      r = { ok: true, warning: e.message };
+    }
+    if (r && r.ok === false) return { ok: false, error: r.error, status: lxcService.statusOf(vm) };
     setDbStatus(vm.id, 'running');
     logActivity({ user_id: user ? user.id : null, vm_id: vm.id, event: 'vm:restart', details: { virt: 'lxc' } });
-    return { ok: true, status: 'running' };
+    return { ok: true, status: 'running', warning: r && r.warning };
   }
-  await stop(vm, { user });
+  const stopped = await stop(vm, { user });
+  if (stopped && stopped.ok === false) {
+    return { ok: false, error: stopped.error, status: stopped.status };
+  }
   await new Promise((r) => setTimeout(r, 1500));
   return start(vm, { user });
 }

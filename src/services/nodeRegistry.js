@@ -275,15 +275,16 @@ async function createVmOnNode(node, payload) {
 }
 
 async function startVmOnNode(node, vm) {
-  // Agent-side start/stop block on pidfile and port-release waits, so the 8s
-  // default aborted mid-work and reported false "start/stop failed" errors.
-  return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/start`, timeout: 60000 });
+  // LXC start installs openssh-server and retries the repair; KVM start can
+  // download a missing image. Both legitimately take far longer than 60s.
+  return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/start`, timeout: 300000 });
 }
 async function stopVmOnNode(node, vm, force) {
-  return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/stop`, body: JSON.stringify({ force: !!force }), timeout: 60000 });
+  return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/stop`, body: JSON.stringify({ force: !!force }), timeout: 120000 });
 }
 async function restartVmOnNode(node, vm) {
-  return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/restart`, timeout: 60000 });
+  // Restart = verified stop + the same bootstrap work as start.
+  return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/restart`, timeout: 300000 });
 }
 async function deleteVmOnNode(node, vm) {
   return agentJson(node, { method: 'DELETE', path: `/vms/${vm.uuid}`, timeout: 60000 });
@@ -314,7 +315,9 @@ async function clearBootLogsOnNode(node, vm) {
   return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/bootlog/clear`, body: '{}' });
 }
 async function repairSshOnNode(node, vm) {
-  return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/ssh/repair`, body: '{}', timeout: 120000 });
+  // The agent may run apt-get twice (up to 180s per lxc-attach). A shorter
+  // proxy timeout aborted the terminal while the repair was still working.
+  return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/ssh/repair`, body: '{}', timeout: 400000 });
 }
 async function reinstallVmOnNode(node, vm, data) {
   return agentJson(node, { method: 'POST', path: `/vms/${vm.uuid}/reinstall`, body: JSON.stringify(data || {}), timeout: 300000 });

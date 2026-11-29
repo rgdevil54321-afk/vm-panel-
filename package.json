@@ -12,6 +12,7 @@
     "test": "node scripts/test-auto-full.js",
     "test:lxc": "node scripts/test-lxc-config.js",
     "test:bootlog": "node scripts/test-bootlog-image.js",
+    "test:power": "node scripts/test-lxc-config.js && node scripts/test-bootlog-image.js",
     "license": "node scripts/license.js"
   },
   "engines": {

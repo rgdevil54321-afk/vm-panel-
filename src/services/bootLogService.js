@@ -32,7 +32,7 @@ async function clearBootLogs(vm) {
 
   const dir = vmService.vmDir(vm);
   const files = vmService.isLxc(vm)
-    ? ['lxc-start.log', 'console.log', 'boot.log', 'qemu.log']
+    ? ['lxc-start.log', 'console.log', 'ssh-bootstrap.log', 'boot.log', 'qemu.log']
     : ['boot.log', 'qemu.log'];
   let ok = true;
   for (const name of files) {

@@ -1236,7 +1236,10 @@ function stopVm(vm, force = false) {
 }
 
 function restartVm(vm) {
-  stopVm(vm);
+  const stopped = stopVm(vm);
+  if (stopped && stopped.ok === false) {
+    return { ok: false, error: stopped.error || stopped.message || 'Could not stop VM for restart' };
+  }
   return startVm(vm);
 }
 

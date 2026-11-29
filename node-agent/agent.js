@@ -259,12 +259,12 @@ const server = http.createServer(async (req, res) => {
         let force = false;
         try { force = !!(JSON.parse(body.toString() || '{}').force); } catch (e) {}
         const result = await eng.stopVm(vm, force);
-        if (result && result.ok === false) return json(res, 500, { ok: false, error: result.error || 'Failed to stop' });
+        if (result && result.ok === false) return json(res, 500, { ok: false, error: result.error || result.message || 'Failed to stop' });
         return json(res, 200, { ok: true, result });
       }
       if (method === 'POST' && sub === '/restart') {
         const result = await eng.restartVm(vm);
-        if (result && result.ok === false) return json(res, 500, { ok: false, error: result.error || 'Failed to restart' });
+        if (result && result.ok === false) return json(res, 500, { ok: false, error: result.error || result.message || 'Failed to restart' });
         return json(res, 200, { ok: true, result });
       }
       if (method === 'POST' && sub === '/resize') {
@@ -304,7 +304,7 @@ const server = http.createServer(async (req, res) => {
         if (typeof eng.ensureSshReady !== 'function') {
           return json(res, 400, { ok: false, error: 'SSH repair is only supported for LXC containers' });
         }
-        const ok = await eng.ensureSshReady(vm, 60000);
+        const ok = await eng.ensureSshReady(vm, 120000);
         return json(res, ok ? 200 : 503, { ok, log: eng.bootLog(vm) });
       }
 

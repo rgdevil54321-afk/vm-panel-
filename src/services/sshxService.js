@@ -124,6 +124,10 @@ function writeWrapper(vm, target, useSshpass) {
     // interactive-less ssh starts a non-interactive bash that prints nothing
     // and exits immediately - the user just sees an empty shared terminal.
     '-tt',
+    // Ignore the host's ssh_config. Some hosts ship a dangling client.conf
+    // Include; OpenSSH then prints "Can't load config ... client.conf" into
+    // every shared terminal. Loopback/node-host dials need no host config.
+    '-F', '/dev/null',
     '-o', 'StrictHostKeyChecking=no',
     '-o', 'UserKnownHostsFile=/dev/null',
     '-o', 'LogLevel=ERROR',

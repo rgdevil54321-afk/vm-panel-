@@ -586,7 +586,8 @@ async function tryStop(vm, cfgPath, kill) {
       lastError = String((e && e.message) || e);
       continue;
     }
-    if (r.status === 0) return { ok: true };
+    // Even a zero exit is only a success when lxc-info confirms the state.
+    if (r.status === 0 && !isRunning(vm)) return { ok: true };
     lastError = String(r.stderr || (r.error && r.error.message) || ('lxc-stop exited ' + r.status));
     if (!isRunning(vm)) return { ok: true };
   }

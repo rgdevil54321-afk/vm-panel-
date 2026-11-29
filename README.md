@@ -164,6 +164,20 @@ automatically escalated to SIGKILL, and the DB is never marked `stopped` while
 the container is still up. Failures are shown in the UI instead of a false
 success.
 
+KVM power control is now just as strict. QEMU is identified by its command line
+and disk path instead of trusting a pidfile that may be stale or recycled, so
+Start no longer reports a dead VM as "already running" and Stop no longer kills
+an unrelated process. Stop escalates to SIGKILL, kills any survivor with a stale
+pidfile, waits for the SSH/agent ports to be released, and refuses to mark the
+DB stopped while QEMU is still alive. Restart aborts if Stop fails instead of
+launching a second QEMU on ports that are still held.
+
+Remote-node Start / Restart / SSH repair now use multi-minute timeouts: an LXC
+apt install or a KVM image download legitimately takes longer than the old 60s
+proxy limit, which used to cut the operation off mid-work and leave the terminal
+stuck. Shared sshx terminals also ignore the host's `ssh_config`, preventing a
+dangling `client.conf` Include from printing into the guest terminal.
+
 ### Shared IPv4 via Tailscale (option 15)
 
 Every VM runs on QEMU user-mode (slirp) networking with port forwards, so a
